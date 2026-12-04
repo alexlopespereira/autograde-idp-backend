@@ -144,17 +144,17 @@ def audit_roster(a: Achados, bases: dict[str, str]) -> dict[str, object] | None:
     if status != 200 or not csv_texto:
         print(f"  [ERRO] CSV do roster nao baixou (HTTP {status})")
         sys.exit(2)
-    a.ok("CSV baixou", f"HTTP {status}, {len(csv_texto)} bytes")
+    a.ok("CSV baixou")
 
     # Fatal de verdade: `parse_roster` e all-or-nothing. Recusado aqui =
     # `502 roster_unavailable` para TODA a turma, nao so para a linha ruim.
     try:
         entradas = parse_roster(csv_texto)
-    except RosterValidationError as exc:
+    except RosterValidationError:
         a.fatal(
-            f"o parser RECUSA o CSV: {exc}",
+            "o parser RECUSA o CSV (1 arquivo invalido)",
             "a planilha inteira para de valer -> 502 roster_unavailable para "
-            "TODOS os alunos. Conserte a linha citada; contas repetidas se "
+            "TODOS os alunos. Verifique o CSV na fonte privada; contas repetidas se "
             "resolvem mesclando as linhas (a coluna `turma` aceita varias "
             "separadas por `;`, e a `email` tambem).",
         )
@@ -172,16 +172,15 @@ def audit_roster(a: Achados, bases: dict[str, str]) -> dict[str, object] | None:
     import csv as _csv
     import io as _io
 
-    nao_resolvem: list[str] = []
+    nao_resolvem = 0
     for linha in _csv.DictReader(_io.StringIO(csv_texto)):
         for parte in (linha.get("email") or "").replace(",", ";").replace("|", ";").split(";"):
             conta = normalize_email(parte)
             if conta and conta not in entradas:
-                nao_resolvem.append(conta)
+                nao_resolvem += 1
     if nao_resolvem:
         a.fatal(
-            f"{len(nao_resolvem)} conta(s) da planilha NAO resolvem no lookup "
-            f"do middleware: {', '.join(nao_resolvem[:5])}",
+            f"{nao_resolvem} conta(s) da planilha NAO resolvem no lookup do middleware",
             "estes alunos levam 403 not_in_roster vendo o email certo na tela.",
         )
     else:
@@ -194,10 +193,9 @@ def audit_roster(a: Achados, bases: dict[str, str]) -> dict[str, object] | None:
     # Pos-0.5.0 a matricula mora em `turmas/<TURMA>.yaml`. Turma do roster sem
     # calendario em curso NENHUM e a assinatura exata do autofill: a celula
     # parece plausivel (`IA-2026-30`) e nao existe em lugar nenhum.
-    turmas_no_roster: dict[str, int] = {}
-    for entrada in alunos.values():
-        for turma in entrada.turmas:  # type: ignore[attr-defined]
-            turmas_no_roster[turma] = turmas_no_roster.get(turma, 0) + 1
+    turmas_no_roster = {
+        turma for entrada in alunos.values() for turma in entrada.turmas
+    }
 
     com_calendario: set[str] = set()
     for turma in sorted(turmas_no_roster):
@@ -207,19 +205,15 @@ def audit_roster(a: Achados, bases: dict[str, str]) -> dict[str, object] | None:
                 com_calendario.add(turma)
                 break
 
-    sem_calendario = sorted(set(turmas_no_roster) - com_calendario)
+    sem_calendario = turmas_no_roster - com_calendario
     print(f"\n  turmas no roster: {len(turmas_no_roster)}")
-    for turma in sorted(turmas_no_roster):
-        marca = "ok" if turma in com_calendario else "SEM CALENDARIO"
-        print(f"    {turma:<16} {turmas_no_roster[turma]:>3} aluno(s)  {marca}")
 
     if sem_calendario:
         # Aviso e nao fatal: o `prazo:` legado do YAML do exercicio ainda
         # atende turma sem calendario, de proposito (a janela entre publicar o
         # backend e publicar os calendarios e real).
         a.aviso(
-            f"{len(sem_calendario)} turma(s) do roster sem calendario em curso "
-            f"nenhum: {', '.join(sem_calendario)}",
+            f"{len(sem_calendario)} turma(s) do roster sem calendario em nenhum curso",
             "confira se nao e autofill do Sheets na coluna `turma` (ele "
             "incrementa o numero final linha a linha). Se a turma e real, "
             "crie `exercicios/turmas/<TURMA>.yaml` no repo do curso.",
@@ -227,15 +221,13 @@ def audit_roster(a: Achados, bases: dict[str, str]) -> dict[str, object] | None:
 
     # Este e o dano de verdade, e o que a contagem por turma nao mostra: aluno
     # cujas turmas TODAS sao desconhecidas nao consegue fazer exercicio nenhum.
-    encalhados = [
-        entrada.emails[0]  # type: ignore[attr-defined]
+    encalhados = sum(
+        bool(entrada.turmas and not (set(entrada.turmas) & com_calendario))
         for entrada in alunos.values()
-        if entrada.turmas and not (set(entrada.turmas) & com_calendario)  # type: ignore[attr-defined]
-    ]
+    )
     if encalhados:
         a.fatal(
-            f"{len(encalhados)} aluno(s) sem NENHUMA turma com calendario: "
-            f"{', '.join(encalhados[:5])}",
+            f"{encalhados} aluno(s) sem NENHUMA turma com calendario",
             "eles levam 403 turma_not_eligible em qualquer exercicio dos dois "
             "cursos. Corrija a coluna `turma` da linha deles.",
         )
@@ -259,71 +251,61 @@ def audit_calendarios(a: Achados, bases: dict[str, str], turmas: list[str]) -> N
     secao("Calendarios das turmas (turmas/<TURMA>.yaml na main)")
 
     agora = datetime.now(tz=timezone.utc)
-    achou_algum = False
+    encontrados = invalidos = divergentes = indisponiveis = 0
+    exercicios = ausentes = vencidos = 0
 
-    for curso, base in sorted(bases.items()):
+    for _, base in sorted(bases.items()):
         for turma in turmas:
-            url = calendario_url(base, turma)
-            status, texto = http_get(url)
+            status, texto = http_get(calendario_url(base, turma))
             if status == 404:
                 continue  # turma nao cursa este curso — ausencia legitima
             if status != 200 or not texto:
-                a.aviso(f"{curso}/{turma}: calendario respondeu HTTP {status}")
+                indisponiveis += 1
                 continue
-            achou_algum = True
+            encontrados += 1
 
             try:
                 calendario = parse_calendario(texto)
-            except CalendarioValidationError as exc:
-                a.fatal(
-                    f"{curso}/{turma}: calendario NAO parseia: {exc}",
-                    "a turma inteira leva 502 calendario_unavailable a cada "
-                    "submissao. Atencao nos ids numericos de TD: `1.1:` sem "
-                    "aspas e lido como float e derruba o arquivo — use "
-                    '`"1.1":`.',
-                )
+            except CalendarioValidationError:
+                invalidos += 1
                 continue
 
             if calendario.turma != turma:
-                a.fatal(
-                    f"{curso}/{turma}: campo `turma` diz {calendario.turma!r} "
-                    f"mas o arquivo se chama {turma}.yaml",
-                    "o backend acha o arquivo pelo NOME e confia no campo; "
-                    "divergindo, a matricula vai para a turma errada.",
-                )
+                divergentes += 1
 
-            a.ok(
-                f"{curso}/{turma}: calendario parseia",
-                f"{len(calendario.janelas)} exercicio(s)",
-            )
-
+            exercicios += len(calendario.janelas)
             for eid, janela in sorted(calendario.janelas.items()):
-                # Listar exercicio que responde 404 matricula a turma em algo
-                # que nao existe: o aluno recebe `exercise_not_found` num id
-                # que o calendario afirma ser dele.
                 status_yaml, _ = http_get(f"{base.rstrip('/')}/{eid}.yaml")
                 if status_yaml != 200:
-                    a.fatal(
-                        f"{curso}/{turma}/{eid}: o calendario lista o "
-                        f"exercicio mas o YAML dele responde HTTP "
-                        f"{status_yaml} na main",
-                        "publique o YAML antes de listar o exercicio, ou "
-                        "remova a linha do calendario.",
-                    )
+                    ausentes += 1
                 if janela.fecha is not None and janela.fecha < agora:
-                    dias = (agora - janela.fecha).days
-                    # Aviso: prazo vencido e estado legitimo depois da aula.
-                    # Reportado porque prazo do semestre ANTERIOR num exercicio
-                    # aberto foi o que marcou toda a aula 1 de IA com 107 dias
-                    # de atraso sem disparar nada.
-                    a.aviso(
-                        f"{curso}/{turma}/{eid}: prazo venceu ha {dias} dia(s) "
-                        f"({janela.fecha.isoformat()})",
-                        "toda submissao daqui pra frente e gravada como "
-                        "`late`, e o campo nunca e recalculado.",
-                    )
+                    vencidos += 1
 
-    if not achou_algum:
+    if indisponiveis:
+        a.aviso(f"{indisponiveis} calendario(s) indisponivel(is)")
+    if invalidos:
+        a.fatal(
+            f"{invalidos} calendario(s) recusado(s) pelo parser",
+            "revise o YAML na origem; ids numericos como 1.1 precisam de aspas.",
+        )
+    if divergentes:
+        a.fatal(
+            f"{divergentes} calendario(s) com turma diferente do nome do arquivo",
+            "alinhe o campo turma ao nome do arquivo na origem.",
+        )
+    if ausentes:
+        a.fatal(
+            f"{ausentes} referencia(s) a exercicio com YAML indisponivel",
+            "publique o YAML antes de listar o exercicio ou remova a referencia.",
+        )
+    if vencidos:
+        a.aviso(f"{vencidos} referencia(s) a exercicio com prazo vencido")
+    if encontrados:
+        a.ok(
+            "calendarios aceitos pelo parser",
+            f"{encontrados - invalidos}/{encontrados}; {exercicios} referencia(s) a exercicios",
+        )
+    else:
         a.aviso(
             "nenhum calendario encontrado para as turmas do roster",
             "confira EXERCISES_BASE_URL* e se os `turmas/*.yaml` estao na main.",
@@ -340,9 +322,7 @@ def main(argv: list[str]) -> int:
     if not bases:
         print("  [ERRO] nenhuma EXERCISES_BASE_URL* definida no ambiente")
         return 2
-    print("bases por curso:")
-    for curso, base in sorted(bases.items()):
-        print(f"  {curso:<6} {base}")
+    print(f"bases por curso: {len(bases)}")
 
     a = Achados()
     entradas = None
@@ -357,7 +337,11 @@ def main(argv: list[str]) -> int:
         else:
             if entradas is None:
                 status, csv_texto = http_get(os.environ.get("ROSTER_URL", ""))
-                entradas = parse_roster(csv_texto) if status == 200 else {}
+                try:
+                    entradas = parse_roster(csv_texto) if status == 200 else {}
+                except RosterValidationError:
+                    a.fatal("o parser RECUSA o CSV (1 arquivo invalido)")
+                    entradas = {}
             turmas = sorted(
                 {t for e in entradas.values() for t in e.turmas}  # type: ignore[attr-defined]
             )
@@ -374,5 +358,14 @@ def main(argv: list[str]) -> int:
     return 0
 
 
+def run_cli(argv: list[str]) -> int:
+    """Nao ecoar excecoes que podem conter URLs ou dados de entrada."""
+    try:
+        return main(argv)
+    except Exception:
+        print("  [ERRO] A auditoria nao concluiu. Verifique a origem em ambiente privado.")
+        return 2
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    raise SystemExit(run_cli(sys.argv))
