@@ -1,0 +1,151 @@
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from airflow.sdk import task
+
+    AGGREGATE = str()
+    SOURCE = str()
+    DAG_ID = str()
+
+# Only the publisher fills in the DAG header. No student expressions run here.
+import hashlib
+import json
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
+
+
+def collect(source, get):
+    if source == "coingecko":
+        url = "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=8&precision=6"
+    elif source == "openfda":
+        url = "https://api.fda.gov/drug/event.json?search=receivedate:%5B20250106+TO+20250112%5D&count=receivedate"
+    else:
+        raise ValueError("Fonte desconhecida")
+    import time
+
+    attempts = 3 if source == "coingecko" else 7
+    for attempt in range(attempts):
+        try:
+            response = get(url)
+            if response.status_code == 200:
+                return response.json()
+            if response.status_code not in {408, 429, 500, 502, 503, 504}:
+                raise ValueError(f"HTTP {response.status_code}")
+        except (OSError, TimeoutError):
+            pass
+        if attempt + 1 < attempts:
+            time.sleep(12 if source == "coingecko" else 2)
+    raise RuntimeError("Limite de tentativas atingido")
+
+
+def normalize(source, payload, end):
+    rows = {}
+    if source == "coingecko":
+        for stamp, price in payload["prices"]:
+            day = datetime.fromtimestamp(stamp / 1000, timezone.utc).date()
+            if not end - timedelta(days=7) <= day < end:
+                continue
+            amount = Decimal(str(price))
+            if not amount.is_finite() or amount <= 0:
+                raise ValueError("Preço inválido")
+            if day not in rows or rows[day][0] < stamp:
+                rows[day] = stamp, str(amount.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+        field = "preco_usd"
+    else:
+        end = date(2025, 1, 13)
+        for item in payload["results"]:
+            day = datetime.strptime(item["time"], "%Y%m%d").date()
+            if day in rows or type(item["count"]) is not int or item["count"] < 0:
+                raise ValueError("Contagem inválida")
+            rows[day] = 0, item["count"]
+        field = "quantidade"
+    if set(rows) != {end - timedelta(days=i) for i in range(1, 8)}:
+        raise ValueError("Série incompleta")
+    return [{"dia": day.isoformat(), field: rows[day][1]} for day in sorted(rows)]
+
+
+# DAG_FACTORY
+def pipeline():
+    from airflow.sdk import get_current_context
+
+    options = dict(retries=0, execution_timeout=timedelta(seconds=60), pool="turma")
+
+    @task(**{**options, "pool": "cotacoes" if SOURCE == "coingecko" else "turma"})
+    def extrair():
+        import requests
+        from requests.adapters import HTTPAdapter
+
+        with requests.Session() as session:
+            session.trust_env = False
+            session.mount("https://", HTTPAdapter(max_retries=0))
+
+            def get(url):
+                return session.get(url, allow_redirects=False, timeout=5)
+
+            if SOURCE != "coingecko":
+                return collect(SOURCE, get)
+            from google.api_core.exceptions import NotFound, PreconditionFailed
+            from google.cloud import storage
+
+            day = get_current_context()["dag_run"].start_date.astimezone(timezone.utc).date()
+            # This pool has a single slot. Reuse the validated UTC window across students.
+            import os
+
+            bucket = storage.Client(project="idp-airflow-lab-2026").bucket(os.environ["LAB_BUCKET"])
+            blob = bucket.blob(f"data/aula07/btc-{day}.json")
+            try:
+                return json.loads(blob.download_as_bytes(timeout=8))
+            except NotFound:
+                payload = collect(SOURCE, get)
+                normalize(SOURCE, payload, day)
+                try:
+                    blob.upload_from_string(json.dumps(payload), if_generation_match=0, timeout=8)
+                except PreconditionFailed:
+                    return json.loads(blob.download_as_bytes(timeout=8))
+                return payload
+
+    @task(task_id=AGGREGATE or "validar", **options)
+    def aggregate(payload):
+        end = get_current_context()["dag_run"].start_date.astimezone(timezone.utc).date()
+        return normalize(SOURCE, payload, end)
+
+    @task(**options)
+    def publicar(rows):
+        from google.cloud import bigquery
+
+        client = bigquery.Client(project="idp-airflow-lab-2026", location="us-central1")
+        name, kind = (
+            ("preco_usd", "NUMERIC") if SOURCE == "coingecko" else ("quantidade", "INTEGER")
+        )
+        config = bigquery.LoadJobConfig(
+            schema=[
+                bigquery.SchemaField("dia", "DATE", mode="REQUIRED"),
+                bigquery.SchemaField(name, kind, mode="REQUIRED"),
+            ],
+            write_disposition="WRITE_TRUNCATE",
+        )
+        run_id = get_current_context()["dag_run"].run_id
+        job_id = "aula07_" + hashlib.sha256((DAG_ID + run_id).encode()).hexdigest()
+        job = client.load_table_from_json(
+            rows, "idp-airflow-lab-2026.aula07." + DAG_ID, job_id=job_id, job_config=config
+        )
+        job.result(timeout=45)
+        if job.output_rows != 7:
+            raise ValueError("Carga incompleta")
+        print("Carga concluída com sete dias")
+
+    rows = aggregate(extrair())
+    if AGGREGATE:
+
+        @task(**options)
+        def validar(series):
+            if len(series) != 7 or len({row["dia"] for row in series}) != 7:
+                raise ValueError("Esperados sete dias distintos")
+            return series
+
+        rows = validar(rows)
+    publicar(rows)
+
+
+if "DAG_ID" in globals():
+    pipeline()

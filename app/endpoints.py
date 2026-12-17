@@ -58,6 +58,9 @@ NOTA_COL_IDX = 6
 
 class GradeRequestBody(BaseModel):
     exercicio: str
+    dag_source: str | None = None
+    lab_name: str = ""
+    run_at: list[str] = []
     # Vazio é legítimo para exercício com `requer_repositorio: false` no YAML —
     # o CLI nem lê o remote nesse caso. Quem exige repo cobra abaixo, em
     # `_validate_and_grade`, onde a mensagem pode citar o exercício.
@@ -575,6 +578,9 @@ def _validate_and_grade(
 
 @router.post("/grade-preview")
 async def grade_preview(body: GradeRequestBody, request: Request) -> Any:
+    if body.exercicio in {"7.1", "7.2", "7.3"}:
+        from app.airflow_lab.service import submit
+        return await asyncio.to_thread(submit, request.state.user, body, True)
     # Antes do `to_thread`, de proposito: `asyncio.to_thread` COPIA o contexto
     # para a thread, entao o que for setado lá dentro nao volta para este
     # handler — e as recusas de rate-limit abaixo sao emitidas aqui, fora da
@@ -834,6 +840,9 @@ def _grade_one_sql(dataset: DatasetSql | None, pergunta: Pergunta, resposta: str
 
 @router.post("/submissions")
 async def submissions(body: SubmissionRequestBody, request: Request) -> Any:
+    if body.exercicio in {"7.1", "7.2", "7.3"}:
+        from app.airflow_lab.service import submit
+        return await asyncio.to_thread(submit, request.state.user, body, False)
     # Antes do `to_thread`, de proposito: `asyncio.to_thread` COPIA o contexto
     # para a thread, entao o que for setado lá dentro nao volta para este
     # handler — e as recusas de rate-limit abaixo sao emitidas aqui, fora da

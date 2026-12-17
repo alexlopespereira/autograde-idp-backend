@@ -1,0 +1,313 @@
+"""Private Cloud Run worker. Only the task queue's OIDC identity may invoke it."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
+
+import google.auth
+import jwt
+import requests
+from fastapi import FastAPI, HTTPException
+from google.auth.transport.requests import AuthorizedSession
+from google.cloud import bigquery, firestore, storage
+
+from .engine import END, PREFIX
+from .service import COURSE, PROJECT, REGION, db
+
+app = FastAPI()
+REPO = "alexlopespereira/airflow-lab-idp"
+API = "https://api.github.com"
+BUCKET = "aula07"
+FINAL = {"sucesso", "falha", "expirada"}
+
+
+def github(dag, code):
+    now = int(time.time())
+    token = jwt.encode(
+        {"iat": now - 60, "exp": now + 480, "iss": os.environ["LAB_APP_ID"]},
+        os.environ["LAB_APP_KEY"],
+        algorithm="RS256",
+    )
+    auth = requests.post(
+        API + "/app/installations/" + str(int(os.environ["LAB_INSTALLATION"])) + "/access_tokens",
+        headers={"Authorization": "Bearer " + token},
+        json={"repositories": ["airflow-lab-idp"], "permissions": {"contents": "write"}},
+        timeout=10,
+    )
+    auth.raise_for_status()
+    headers = {"Authorization": "Bearer " + auth.json()["token"]}
+    path = "dags/" + dag + ".py"
+    url = API + "/repos/" + REPO + "/contents/" + path
+    existing = requests.get(url, headers=headers, params={"ref": "main"}, timeout=10)
+    payload = {
+        "branch": "main",
+        "message": "Publish " + dag,
+        "content": base64.b64encode(code.encode()).decode(),
+    }
+    if existing.status_code != 404:
+        existing.raise_for_status()
+        payload["sha"] = existing.json()["sha"]
+        if base64.b64decode(existing.json()["content"]) == code.encode():
+            head = requests.get(
+                API + "/repos/" + REPO + "/commits/main", headers=headers, timeout=10
+            )
+            head.raise_for_status()
+            commit = head.json()["sha"]
+        else:
+            commit = None
+    else:
+        commit = None
+    if not commit:
+        saved = requests.put(url, headers=headers, json=payload, timeout=15)
+        saved.raise_for_status()
+        commit = saved.json()["commit"]["sha"]
+    check = requests.get(url, headers=headers, params={"ref": commit}, timeout=10)
+    check.raise_for_status()
+    if base64.b64decode(check.json()["content"]) != code.encode():
+        raise RuntimeError("Commit mismatch")
+    return "https://github.com/" + REPO + "/blob/" + commit + "/" + path
+
+
+def upload(dag, code):
+    bucket = storage.Client(project=PROJECT).bucket(os.environ["LAB_BUCKET"])
+    blob = bucket.blob("dags/" + dag + ".py")
+    current = bucket.get_blob(blob.name)
+    if current and current.download_as_bytes() == code.encode():
+        return
+    blob.upload_from_string(
+        code, content_type="text/x-python", if_generation_match=current.generation if current else 0
+    )
+
+
+def airflow(path, data=None, missing=False):
+    session = AuthorizedSession(
+        google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])[0]
+    )
+    result = session.request(
+        "GET" if data is None else "POST",
+        os.environ["LAB_AIRFLOW"].rstrip("/") + "/api/v2/" + path,
+        json=data,
+        timeout=15,
+        allow_redirects=False,
+    )
+    if result.status_code == 404 and missing:
+        return None
+    if result.status_code == 409 and data:
+        return None
+    result.raise_for_status()
+    return result.json()
+
+
+def evaluate(job, path, info):
+    if info["state"] != "success":
+        raise ValueError("Execução sem sucesso.")
+    if job["exercise"] == "7.1":
+        logs = airflow(path + "/taskInstances/apresentar/logs/1")
+        expected = "Olá! Meu nome é " + job["name"] + "."
+        if not any(item.get("event", "").strip() == expected for item in logs.get("content", [])):
+            raise ValueError("Mensagem esperada ausente no log.")
+        return [20, 20, 30, 30]
+    client = bigquery.Client(project=PROJECT, location=REGION)
+    table = PROJECT + "." + BUCKET + "." + job["dag"]
+    btc = job["exercise"] == "7.2"
+    metric = "preco_usd" if btc else "quantidade"
+    schema = client.get_table(table).schema
+    if [(x.name, x.field_type) for x in schema] != [
+        ("dia", "DATE"),
+        (metric, "NUMERIC" if btc else "INTEGER"),
+    ]:
+        raise ValueError("Esquema inesperado.")
+    # Compare to the original extraction, not a second call to the external API.
+    raw = airflow(path + "/taskInstances/extrair/xcomEntries/return_value?deserialize=true")[
+        "value"
+    ]
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    end = (
+        datetime.fromisoformat(info["start_date"]).astimezone(timezone.utc).date()
+        if btc
+        else datetime(2025, 1, 13).date()
+    )
+    expected = {}
+    if btc:
+        for stamp, price in sorted(raw["prices"]):
+            day = datetime.fromtimestamp(stamp / 1000, timezone.utc).date()
+            if 1 <= (end - day).days <= 7:
+                expected[day] = Decimal(str(price)).quantize(
+                    Decimal("0.000001"), rounding=ROUND_HALF_UP
+                )
+    else:
+        expected = {
+            datetime.strptime(r["time"], "%Y%m%d").date(): r["count"] for r in raw["results"]
+        }
+    rows = list(client.list_rows(table, max_results=8))
+    actual = {r["dia"]: r[metric] for r in rows}
+    if (
+        len(rows) != 7
+        or set(actual) != {end - timedelta(days=i) for i in range(1, 8)}
+        or actual != expected
+    ):
+        raise ValueError("A tabela não corresponde aos sete dias extraídos.")
+    job_id = "aula07_" + hashlib.sha256((job["dag"] + info["dag_run_id"]).encode()).hexdigest()
+    load = client.get_job(job_id, location=REGION)
+    if (
+        load.write_disposition != "WRITE_TRUNCATE"
+        or str(load.destination) != table
+        or load.output_rows != 7
+    ):
+        raise ValueError("Carga não confirmada.")
+    return [20, 25, 25, 20, 10]
+
+
+def grade(job, points):
+    from app.endpoints import get_sheets_writer
+    from app.sheets_writer import SubmissionRow
+
+    labels = (
+        ["estrutura", "tarefa", "execucao", "mensagem"]
+        if job["exercise"] == "7.1"
+        else ["estrutura", "coleta", "validacao", "carga", "idempotencia"]
+    )
+    row = SubmissionRow(
+        timestamp_utc=job["created"],
+        submission_id=job["id"],
+        email=job["email"],
+        nome=job["full_name"],
+        turma=COURSE,
+        exercicio=job["exercise"],
+        nota=sum(points),
+        nota_max=100,
+        criterios_json=json.dumps(
+            [{"id": k, "pontos": v, "ok": True} for k, v in zip(labels, points)]
+        ),
+        repo_url=job["code_url"],
+        github_user_verificado=False,
+        late=False,
+        dias_apos_recomendado=0,
+        client_version="aula07",
+        client_platform="airflow",
+        spec_sha=job["digest"],
+    )
+    result = asyncio.run(get_sheets_writer().append_submission(row))
+    if result.written and result.row_count_after != result.row_count_before + 1:
+        raise RuntimeError("Sheet not confirmed")
+
+
+def advance(job, index, save):
+    key = job["id"]
+    dag = PREFIX[job["exercise"]] + "_" + job["student"]
+    code = job["approved_code"]
+    if dag != job["dag"] or hashlib.sha256(code.encode()).hexdigest() != job["code_sha256"]:
+        return "falha", "Versão aprovada inválida."
+    base = os.environ["LAB_AIRFLOW"].rstrip("/")
+    rid = "lab_" + key + "_" + str(index)
+    path = f"dags/{dag}/dagRuns/{rid}"
+    ui = f"{base}/dags/{dag}/runs/{rid}"
+    task = "apresentar" if job["exercise"] == "7.1" else "publicar"
+    if datetime.now(timezone.utc) >= END and not job.get("code_url"):
+        return "expirada", "Janela encerrada."
+    if not job.get("code_url"):
+        save(code_url=github(dag, code), state="publicada")
+    info = airflow(path, missing=True)
+    if info is None:
+        if datetime.now(timezone.utc) >= END:
+            return "expirada", "Janela encerrada."
+        meta = airflow("dags/" + dag, missing=True)
+        if (
+            not meta
+            or "rev:" + key not in [t["name"] for t in meta["tags"]]
+            or meta["has_import_errors"]
+        ):
+            upload(dag, code)
+            return "importando", "Aguardando importação da versão publicada."
+        info = airflow(
+            "dags/" + dag + "/dagRuns",
+            {
+                "dag_run_id": rid,
+                "logical_date": None,
+                "conf": {"nome": job["name"]} if job["exercise"] == "7.1" else {},
+            },
+        )
+        if info is None:
+            return "aguardando", "Conferindo disparo anterior."
+    save(run_url=ui, logs_url=ui + "/tasks/" + task + "/logs")
+    if info["state"] in {"running", "queued"}:
+        return "executando", "Execução em andamento."
+    if info["state"] != "success":
+        return "falha", "Confira o log da tarefa."
+    try:
+        points = evaluate(job, path, info)
+    except ValueError as error:
+        return "falha", str(error)
+    if not job.get("score"):
+        grade(job, points)
+        save(score=sum(points))
+    return "sucesso", "Execução e resultado verificados."
+
+
+@app.post("/run")
+def run(payload: dict):
+    # Deploy this service with IAM invoker protection, never as a public route.
+    store = db()
+    index = int(payload["index"])
+    key = uuid_key(payload["id"])
+    ref = store.collection("lab_jobs").document(key)
+    job = ref.get().to_dict()
+    if not job or not 0 <= index < len(job["dates"]):
+        raise HTTPException(404)
+    if job["runs"].get(str(index), {}).get("state") in FINAL:
+        return {"ok": True}
+    now = datetime.now(timezone.utc)
+    if now < datetime.fromisoformat(job["dates"][index]):
+        raise HTTPException(503)
+    lock = store.collection("lab_locks").document(job["dag"])
+    owner = key + "_" + str(index)
+
+    @firestore.transactional
+    def claim(tx):
+        lease = lock.get(transaction=tx).to_dict() or {}
+        if lease.get("owner") != owner and lease.get("until", now) > now:
+            raise HTTPException(503)
+        tx.set(lock, {"owner": owner, "until": now + timedelta(minutes=15)})
+
+    claim(store.transaction())
+
+    def save(**changes):
+        ref.update(changes)
+        job.update(changes)
+
+    # Do not show links from an earlier run while waiting for a scheduled revision.
+    previous = job["runs"].get(str(index), {})
+    for field in ("run_url", "logs_url"):
+        job[field] = previous.get(field)
+    state, message = advance(job, index, save)
+    save(
+        state=state,
+        message=message,
+        run_url=job["run_url"],
+        logs_url=job["logs_url"],
+        runs={
+            **job["runs"],
+            str(index): {
+                "state": state,
+                "run_url": job.get("run_url"),
+                "logs_url": job.get("logs_url"),
+                "message": message,
+            },
+        },
+    )
+    if state not in FINAL:
+        raise HTTPException(503, "Aguardando o Airflow.")
+    lock.delete()
+    return {"ok": True}
+
+
+def uuid_key(key):
+    import uuid
+
+    return uuid.UUID(key).hex
