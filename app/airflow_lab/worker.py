@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException
 from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery, firestore, storage
 
-from .engine import END, PREFIX
+from .engine import END, PREFIX, dag_name, table_id
 from .service import COURSE, PROJECT, REGION, db
 
 app = FastAPI()
@@ -34,9 +34,15 @@ def github(dag, code):
         algorithm="RS256",
     )
     auth = requests.post(
-        API + "/app/installations/" + str(int(os.environ["LAB_INSTALLATION"])) + "/access_tokens",
+        API
+        + "/app/installations/"
+        + str(int(os.environ["LAB_INSTALLATION"]))
+        + "/access_tokens",
         headers={"Authorization": "Bearer " + token},
-        json={"repositories": ["airflow-lab-idp"], "permissions": {"contents": "write"}},
+        json={
+            "repositories": ["airflow-lab-idp"],
+            "permissions": {"contents": "write"},
+        },
         timeout=10,
     )
     auth.raise_for_status()
@@ -73,20 +79,27 @@ def github(dag, code):
     return "https://github.com/" + REPO + "/blob/" + commit + "/" + path
 
 
-def upload(dag, code):
+def upload(dag, code, display):
     bucket = storage.Client(project=PROJECT).bucket(os.environ["LAB_BUCKET"])
-    blob = bucket.blob("dags/" + dag + ".py")
-    current = bucket.get_blob(blob.name)
-    if current and current.download_as_bytes() == code.encode():
-        return
-    blob.upload_from_string(
-        code, content_type="text/x-python", if_generation_match=current.generation if current else 0
-    )
+    # Only the Python file goes to GitHub. Publish the private name before the DAG.
+    for suffix, data, kind in (
+        (".txt", display, "text/plain"),
+        (".py", code, "text/x-python"),
+    ):
+        blob = bucket.blob("dags/" + dag + suffix)
+        current = bucket.get_blob(blob.name)
+        if current and current.download_as_bytes() == data.encode():
+            continue
+        blob.upload_from_string(
+            data, content_type=kind, if_generation_match=current.generation if current else 0
+        )
 
 
 def airflow(path, data=None, missing=False):
     session = AuthorizedSession(
-        google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])[0]
+        google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])[
+            0
+        ]
     )
     result = session.request(
         "GET" if data is None else "POST",
@@ -113,23 +126,29 @@ def evaluate(job, path, info):
     if job["exercise"] == "7.1":
         logs = airflow(path + "/taskInstances/apresentar/logs/1", missing=True) or {}
         expected = "Olá! Meu nome é " + job["name"] + "."
-        if not any(item.get("event", "").strip() == expected for item in logs.get("content", [])):
+        if not any(
+            item.get("event", "").strip() == expected
+            for item in logs.get("content", [])
+        ):
             raise LogPending("Mensagem esperada ausente no log.")
         return [20, 20, 30, 30]
     client = bigquery.Client(project=PROJECT, location=REGION)
-    table = PROJECT + "." + BUCKET + "." + job["dag"]
+    table = PROJECT + "." + BUCKET + "." + table_id(job["exercise"], job["full_name"])
     btc = job["exercise"] == "7.2"
     metric = "preco_usd" if btc else "quantidade"
-    schema = client.get_table(table).schema
+    target = client.get_table(table)
+    if (target.labels or {}).get("aula07_dag") != job["dag"]:
+        raise ValueError("Identificação da tabela inválida.")
+    schema = target.schema
     if [(x.name, x.field_type) for x in schema] != [
         ("dia", "DATE"),
         (metric, "NUMERIC" if btc else "INTEGER"),
     ]:
         raise ValueError("Esquema inesperado.")
     # Compare to the original extraction, not a second call to the external API.
-    raw = airflow(path + "/taskInstances/extrair/xcomEntries/return_value?deserialize=true")[
-        "value"
-    ]
+    raw = airflow(
+        path + "/taskInstances/extrair/xcomEntries/return_value?deserialize=true"
+    )["value"]
     if isinstance(raw, str):
         raw = json.loads(raw)
     end = (
@@ -147,7 +166,8 @@ def evaluate(job, path, info):
                 )
     else:
         expected = {
-            datetime.strptime(r["time"], "%Y%m%d").date(): r["count"] for r in raw["results"]
+            datetime.strptime(r["time"], "%Y%m%d").date(): r["count"]
+            for r in raw["results"]
         }
     rows = list(client.list_rows(table, max_results=8))
     actual = {r["dia"]: r[metric] for r in rows}
@@ -157,7 +177,10 @@ def evaluate(job, path, info):
         or actual != expected
     ):
         raise ValueError("A tabela não corresponde aos sete dias extraídos.")
-    job_id = "aula07_" + hashlib.sha256((job["dag"] + info["dag_run_id"]).encode()).hexdigest()
+    job_id = (
+        "aula07_"
+        + hashlib.sha256((job["dag"] + info["dag_run_id"]).encode()).hexdigest()
+    )
     load = client.get_job(job_id, location=REGION)
     if (
         load.write_disposition != "WRITE_TRUNCATE"
@@ -206,7 +229,10 @@ def advance(job, index, save):
     key = job["id"]
     dag = PREFIX[job["exercise"]] + "_" + job["student"]
     code = job["approved_code"]
-    if dag != job["dag"] or hashlib.sha256(code.encode()).hexdigest() != job["code_sha256"]:
+    if (
+        dag != job["dag"]
+        or hashlib.sha256(code.encode()).hexdigest() != job["code_sha256"]
+    ):
         return "falha", "Versão aprovada inválida."
     base = os.environ["LAB_AIRFLOW"].rstrip("/")
     rid = "lab_" + key + "_" + str(index)
@@ -221,13 +247,15 @@ def advance(job, index, save):
     if info is None:
         if datetime.now(UTC) >= END:
             return "expirada", "Janela encerrada."
+        display = dag_name(job["exercise"], job["full_name"])
         meta = airflow("dags/" + dag, missing=True)
         if (
             not meta
             or "rev:" + key not in [t["name"] for t in meta["tags"]]
+            or meta.get("dag_display_name") != display
             or meta["has_import_errors"]
         ):
-            upload(dag, code)
+            upload(dag, code, display)
             return "importando", "Aguardando importação da versão publicada."
         info = airflow(
             "dags/" + dag + "/dagRuns",
@@ -259,7 +287,15 @@ def advance(job, index, save):
     if not job.get("score"):
         grade(job, points)
         save(score=sum(points))
-    return "sucesso", "Execução e resultado verificados."
+    message = "Execução e resultado verificados."
+    if job["exercise"] in ("7.2", "7.3"):
+        identifier = table_id(job["exercise"], job["full_name"])
+        message += (
+            f"\nTabela: {PROJECT}.{BUCKET}.{identifier}"
+            f"\nBigQuery: https://console.cloud.google.com/bigquery?project={PROJECT}"
+            f"&p={PROJECT}&d={BUCKET}&t={identifier}&page=table"
+        )
+    return "sucesso", message
 
 
 @app.post("/run")

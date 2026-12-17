@@ -49,7 +49,10 @@ def normalize(source, payload, end):
             if not amount.is_finite() or amount <= 0:
                 raise ValueError("Preço inválido")
             if day not in rows or rows[day][0] < stamp:
-                rows[day] = stamp, str(amount.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+                rows[day] = (
+                    stamp,
+                    str(amount.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)),
+                )
         field = "preco_usd"
     else:
         end = date(2025, 1, 13)
@@ -62,6 +65,40 @@ def normalize(source, payload, end):
     if set(rows) != {end - timedelta(days=i) for i in range(1, 8)}:
         raise ValueError("Série incompleta")
     return [{"dia": day.isoformat(), field: rows[day][1]} for day in sorted(rows)]
+
+
+def destination(client, dag_id, source):
+    """Resolve a private preprovisioned table by its opaque DAG label."""
+    import re
+
+    prefixes = {"coingecko": "exercicio-7_2_", "openfda": "exercicio-7_3_"}
+    dataset = "idp-airflow-lab-2026.aula07"
+    matches = [
+        item.table_id
+        for item in client.list_tables(dataset, timeout=12)
+        if (item.labels or {}).get("aula07_dag") == dag_id
+    ]
+    if len(matches) != 1 or not re.fullmatch(
+        prefixes[source] + r"[A-Z0-9_]+", matches[0]
+    ):
+        raise ValueError("Tabela da atividade ausente ou ambígua. Avise o professor.")
+    return dataset + "." + matches[0]
+
+
+def load_rows(client, rows, dag_id, source, job_id, config):
+    """Keep errors containing private table names out of shared task logs."""
+    table = destination(client, dag_id, source)
+    try:
+        job = client.load_table_from_json(rows, table, job_id=job_id, job_config=config)
+        job.result(timeout=45)
+        count = job.output_rows
+    except Exception:  # noqa: BLE001 - redact all BigQuery error messages
+        # The teacher can inspect the original error privately using this opaque job ID.
+        raise RuntimeError(
+            f"Falha no BigQuery. Informe o job {job_id} ao professor."
+        ) from None
+    if count != 7:
+        raise ValueError("Carga incompleta")
 
 
 # DAG_FACTORY
@@ -87,11 +124,17 @@ def pipeline():
             from google.api_core.exceptions import NotFound, PreconditionFailed
             from google.cloud import storage
 
-            day = get_current_context()["dag_run"].start_date.astimezone(timezone.utc).date()
+            day = (
+                get_current_context()["dag_run"]
+                .start_date.astimezone(timezone.utc)
+                .date()
+            )
             # This pool has a single slot. Reuse the validated UTC window across students.
             import os
 
-            bucket = storage.Client(project="idp-airflow-lab-2026").bucket(os.environ["LAB_BUCKET"])
+            bucket = storage.Client(project="idp-airflow-lab-2026").bucket(
+                os.environ["LAB_BUCKET"]
+            )
             blob = bucket.blob(f"data/aula07/btc-{day}.json")
             try:
                 return json.loads(blob.download_as_bytes(timeout=8))
@@ -99,14 +142,18 @@ def pipeline():
                 payload = collect(SOURCE, get)
                 normalize(SOURCE, payload, day)
                 try:
-                    blob.upload_from_string(json.dumps(payload), if_generation_match=0, timeout=8)
+                    blob.upload_from_string(
+                        json.dumps(payload), if_generation_match=0, timeout=8
+                    )
                 except PreconditionFailed:
                     return json.loads(blob.download_as_bytes(timeout=8))
                 return payload
 
     @task(task_id=AGGREGATE or "validar", **options)
     def aggregate(payload):
-        end = get_current_context()["dag_run"].start_date.astimezone(timezone.utc).date()
+        end = (
+            get_current_context()["dag_run"].start_date.astimezone(timezone.utc).date()
+        )
         return normalize(SOURCE, payload, end)
 
     @task(**options)
@@ -115,23 +162,21 @@ def pipeline():
 
         client = bigquery.Client(project="idp-airflow-lab-2026", location="us-central1")
         name, kind = (
-            ("preco_usd", "NUMERIC") if SOURCE == "coingecko" else ("quantidade", "INTEGER")
+            ("preco_usd", "NUMERIC")
+            if SOURCE == "coingecko"
+            else ("quantidade", "INTEGER")
         )
         config = bigquery.LoadJobConfig(
             schema=[
                 bigquery.SchemaField("dia", "DATE", mode="REQUIRED"),
                 bigquery.SchemaField(name, kind, mode="REQUIRED"),
             ],
+            create_disposition="CREATE_NEVER",
             write_disposition="WRITE_TRUNCATE",
         )
         run_id = get_current_context()["dag_run"].run_id
         job_id = "aula07_" + hashlib.sha256((DAG_ID + run_id).encode()).hexdigest()
-        job = client.load_table_from_json(
-            rows, "idp-airflow-lab-2026.aula07." + DAG_ID, job_id=job_id, job_config=config
-        )
-        job.result(timeout=45)
-        if job.output_rows != 7:
-            raise ValueError("Carga incompleta")
+        load_rows(client, rows, DAG_ID, SOURCE, job_id, config)
         print("Carga concluída com sete dias")
 
     rows = aggregate(extrair())

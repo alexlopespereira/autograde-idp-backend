@@ -11,7 +11,7 @@ from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore, tasks_v2
 from google.protobuf.timestamp_pb2 import Timestamp
 
-from .engine import END, PREFIX, SOURCES, START, render, student_id, validate
+from .engine import END, PREFIX, SOURCES, START, dag_name, render, student_id, validate
 
 router = APIRouter()
 PROJECT = "idp-airflow-lab-2026"
@@ -85,6 +85,7 @@ def enqueue(key, index, when):
 def status_payload(job, ledger):
     return {
         **{k: job[k] for k in PUBLIC if k in job},
+        **({"dag": dag_name(job["exercise"], job["full_name"])} if "dag" in job else {}),
         "used": sum(v["slots"] for v in ledger.values()),
         "limit": 20,
     }
@@ -121,6 +122,7 @@ def submit(user, body, preview):
             reserve(ledger, key, digest, 0)
             return ref.get(transaction=tx).to_dict(), ledger
         try:
+            dag_name(ex, user.roster.nome)
             dates = validate(*args, now=now)
         except (ValueError, TypeError, RecursionError) as exc:
             raise HTTPException(422, str(exc)) from None
@@ -151,7 +153,7 @@ def submit(user, body, preview):
     if preview:
         return {
             "valid": True,
-            "dag": dag,
+            "dag": dag_name(ex, job["full_name"]),
             "reserved_if_confirmed": len(job["dates"]),
             "remaining_after": 20 - sum(v["slots"] for v in ledger.values()),
         }

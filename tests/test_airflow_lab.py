@@ -43,6 +43,7 @@ def test_log_availability_after_completion():
         "exercise": "7.1",
         "student": "a" + "2" * 16,
         "name": "Ana",
+        "full_name": "Ana Sá",
         "dag": "hello_a" + "2" * 16,
     }
 
@@ -61,10 +62,14 @@ def test_log_availability_after_completion():
     ):
         api.side_effect = [None, {"tags": [{"name": "rev:old"}]}]
         assert worker.advance(job, 0, save)[0] == "importando"
-        upload.assert_called_once()
+        upload.assert_called_once_with(job["dag"], job["approved_code"], "exercicio-7.1_ANA_SA")
         api.side_effect = [
             None,
-            {"tags": [{"name": "rev:" + job["id"]}], "has_import_errors": False},
+            {
+                "tags": [{"name": "rev:" + job["id"]}],
+                "dag_display_name": "exercicio-7.1_ANA_SA",
+                "has_import_errors": False,
+            },
             {"state": "queued"},
         ]
         assert worker.advance(job, 0, save)[0] == "executando"
