@@ -39,7 +39,12 @@ def db():
 def who(user):
     if COURSE not in user.turmas:
         raise HTTPException(403, "Exercício exclusivo da turma TD-2026-03.")
-    return student_id(user.email, os.environ["LAB_ID_SECRET"])
+    if os.getenv("LAB_ENABLED") != "1":
+        raise HTTPException(403, "Laboratório ainda não liberado.")
+    secret = os.getenv("LAB_ID_SECRET")
+    if not secret:
+        raise HTTPException(503, "Laboratório indisponível. Avise o professor.")
+    return student_id(user.email, secret)
 
 
 def reserve(ledger, key, digest, slots):
@@ -86,11 +91,11 @@ def status_payload(job, ledger):
 
 
 def submit(user, body, preview):
-    student = who(user)
     ex = body.exercicio
     now = datetime.now(timezone.utc)
-    if os.getenv("LAB_ENABLED") != "1" or not START <= now < END:
+    if not START <= now < END:
         raise HTTPException(403, "Laboratório fora da janela de entregas.")
+    student = who(user)
     if ex not in SOURCES or not body.dag_source:
         raise HTTPException(422, "Use o CLI atualizado e o arquivo Python da atividade.")
     args = (ex, body.dag_source, body.lab_name, body.run_at)

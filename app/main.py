@@ -32,6 +32,7 @@ app.include_router(oauth_proxy_router)
 app.include_router(quiz_grades_router)
 
 
+@app.get("/health")
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok", "version": VERSION}

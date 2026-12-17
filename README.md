@@ -53,6 +53,10 @@ gcloud builds submit --config=cloudbuild.yaml \
   --substitutions=_GOOGLE_OAUTH_CLIENT_ID=...,_ROSTER_URL=...,_SHEET_ID=...
 ```
 
+Para conferir a versão em produção, consulte `GET /health`. A rota local `/healthz` continua disponível. O Cloud Run pode interceptar caminhos terminados em z.
+
+O laboratório Airflow fica fechado por padrão. Habilite `LAB_ENABLED=1` somente após configurar `LAB_ID_SECRET`, `LAB_WORKER_URL`, `LAB_INVOKER` e testar a fila, o worker privado e os acessos da turma TD-2026-03. O serviço público e o worker usam pontos de entrada separados.
+
 O deploy em `.github/workflows/cloud-run-deploy.yml` é manual (`workflow_dispatch`). O CI roda em push para `main`, mas não publica em produção. Mantenha o deploy manual enquanto houver turma ativa.
 
 ---

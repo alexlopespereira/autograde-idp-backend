@@ -18,7 +18,7 @@ from app.roster import RosterEntry, fetch_roster, normalize_email
 
 logger = logging.getLogger(__name__)
 
-PUBLIC_PATHS = frozenset({"/healthz", "/oauth/exchange", "/oauth/refresh"})
+PUBLIC_PATHS = frozenset({"/health", "/healthz", "/oauth/exchange", "/oauth/refresh"})
 
 
 @dataclass(frozen=True)
