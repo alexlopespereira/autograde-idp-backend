@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 import google.auth
@@ -103,14 +103,18 @@ def airflow(path, data=None, missing=False):
     return result.json()
 
 
+class LogPending(ValueError):
+    """The task has finished but Cloud Logging may still be ingesting its output."""
+
+
 def evaluate(job, path, info):
     if info["state"] != "success":
         raise ValueError("Execução sem sucesso.")
     if job["exercise"] == "7.1":
-        logs = airflow(path + "/taskInstances/apresentar/logs/1")
+        logs = airflow(path + "/taskInstances/apresentar/logs/1", missing=True) or {}
         expected = "Olá! Meu nome é " + job["name"] + "."
         if not any(item.get("event", "").strip() == expected for item in logs.get("content", [])):
-            raise ValueError("Mensagem esperada ausente no log.")
+            raise LogPending("Mensagem esperada ausente no log.")
         return [20, 20, 30, 30]
     client = bigquery.Client(project=PROJECT, location=REGION)
     table = PROJECT + "." + BUCKET + "." + job["dag"]
@@ -129,14 +133,14 @@ def evaluate(job, path, info):
     if isinstance(raw, str):
         raw = json.loads(raw)
     end = (
-        datetime.fromisoformat(info["start_date"]).astimezone(timezone.utc).date()
+        datetime.fromisoformat(info["start_date"]).astimezone(UTC).date()
         if btc
         else datetime(2025, 1, 13).date()
     )
     expected = {}
     if btc:
         for stamp, price in sorted(raw["prices"]):
-            day = datetime.fromtimestamp(stamp / 1000, timezone.utc).date()
+            day = datetime.fromtimestamp(stamp / 1000, UTC).date()
             if 1 <= (end - day).days <= 7:
                 expected[day] = Decimal(str(price)).quantize(
                     Decimal("0.000001"), rounding=ROUND_HALF_UP
@@ -209,13 +213,13 @@ def advance(job, index, save):
     path = f"dags/{dag}/dagRuns/{rid}"
     ui = f"{base}/dags/{dag}/runs/{rid}"
     task = "apresentar" if job["exercise"] == "7.1" else "publicar"
-    if datetime.now(timezone.utc) >= END and not job.get("code_url"):
+    if datetime.now(UTC) >= END and not job.get("code_url"):
         return "expirada", "Janela encerrada."
     if not job.get("code_url"):
         save(code_url=github(dag, code), state="publicada")
     info = airflow(path, missing=True)
     if info is None:
-        if datetime.now(timezone.utc) >= END:
+        if datetime.now(UTC) >= END:
             return "expirada", "Janela encerrada."
         meta = airflow("dags/" + dag, missing=True)
         if (
@@ -242,6 +246,14 @@ def advance(job, index, save):
         return "falha", "Confira o log da tarefa."
     try:
         points = evaluate(job, path, info)
+    except LogPending as error:
+        # Re-read the same successful task. Never trigger a second run for a delayed log.
+        checks = job.get("log_checks", {})
+        count = checks.get(str(index), 0)
+        if count >= 5:
+            return "falha", str(error)
+        save(log_checks={**checks, str(index): count + 1})
+        return "executando", "Execução concluída. Aguardando o log do Airflow."
     except ValueError as error:
         return "falha", str(error)
     if not job.get("score"):
@@ -262,7 +274,7 @@ def run(payload: dict):
         raise HTTPException(404)
     if job["runs"].get(str(index), {}).get("state") in FINAL:
         return {"ok": True}
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if now < datetime.fromisoformat(job["dates"][index]):
         raise HTTPException(503)
     lock = store.collection("lab_locks").document(job["dag"])

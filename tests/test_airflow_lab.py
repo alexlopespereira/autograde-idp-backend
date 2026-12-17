@@ -29,3 +29,61 @@ def test_lab_without_secret_never_opens_storage(monkeypatch, enabled, code):
                 operation()
             assert error.value.status_code == code
         db.assert_not_called()
+
+
+def test_log_availability_after_completion():
+    import hashlib
+    import os
+    from datetime import timezone
+
+    from app.airflow_lab import engine, worker
+
+    job = {
+        "id": "3" * 32,
+        "exercise": "7.1",
+        "student": "a" + "2" * 16,
+        "name": "Ana",
+        "dag": "hello_a" + "2" * 16,
+    }
+
+    job["approved_code"] = engine.render("7.1", job["student"], job["id"])[1]
+    job["code_sha256"] = hashlib.sha256(job["approved_code"].encode()).hexdigest()
+
+    def save(**fields):
+        job.update(fields)
+
+    with (
+        patch.object(worker, "END", datetime.max.replace(tzinfo=timezone.utc)),
+        patch.dict(os.environ, {"LAB_AIRFLOW": "https://example.invalid"}),
+        patch.object(worker, "github", return_value="fake"),
+        patch.object(worker, "upload") as upload,
+        patch.object(worker, "airflow") as api,
+    ):
+        api.side_effect = [None, {"tags": [{"name": "rev:old"}]}]
+        assert worker.advance(job, 0, save)[0] == "importando"
+        upload.assert_called_once()
+        api.side_effect = [
+            None,
+            {"tags": [{"name": "rev:" + job["id"]}], "has_import_errors": False},
+            {"state": "queued"},
+        ]
+        assert worker.advance(job, 0, save)[0] == "executando"
+        assert api.call_args.args[1]["conf"] == {"nome": "Ana"}
+        with patch.object(worker, "grade") as grade:
+            for missing in (None, {"content": []}, {"content": [{"event": "Outro"}]}):
+                api.side_effect = [{"state": "success"}, missing]
+                assert worker.advance(job, 0, save)[0] == "executando"
+            grade.assert_not_called()
+            api.side_effect = [
+                {"state": "success"},
+                {"content": [{"event": "Olá! Meu nome é Ana."}]},
+            ]
+            assert worker.advance(job, 0, save)[0] == "sucesso"
+            grade.assert_called_once()
+            assert job["score"] == 100
+            for n in range(6):
+                api.side_effect = [{"state": "success"}, {"content": []}]
+                status = worker.advance(job, 1, save)[0]
+                assert status == ("executando" if n < 5 else "falha")
+            grade.assert_called_once()
+            assert job["log_checks"] == {"0": 3, "1": 5}
