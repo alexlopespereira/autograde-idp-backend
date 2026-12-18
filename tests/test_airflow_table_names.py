@@ -48,3 +48,69 @@ def test_shared_load_error_hides_the_private_table():
         runtime.load_rows(client, [], "fda_demo", "openfda", "aula07_example", {})
     assert name not in "".join(traceback.format_exception(info.value))
     client.load_table_from_json.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "exercise,metric,prefix", [("7.2", "preco_usd", "7_2"), ("7.3", "quantidade", "7_3")]
+)
+def test_private_receipt_prepares_only_the_verified_student_query(exercise, metric, prefix):
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.airflow_lab.worker import success_message
+
+    message = success_message(
+        {
+            "exercise": exercise,
+            "full_name": "Júlia D’Ávila",
+            "email": "private@example.invalid",
+            "name": "Spoofed",
+        }
+    )
+    links = dict(line.split(": ", 1) for line in message.splitlines() if ": " in line)
+    table = f"exercicio-{prefix}_JULIA_D_AVILA"
+    assert links["Tabela"] == f"idp-airflow-lab-2026.aula07.{table}"
+
+    def destination(label):
+        chooser = urlsplit(links[label])
+        assert (chooser.scheme, chooser.netloc, chooser.path) == (
+            "https",
+            "accounts.google.com",
+            "/AccountChooser",
+        )
+        assert not chooser.fragment
+        params = parse_qs(chooser.query, strict_parsing=True)
+        assert set(params) == {"continue"}
+        (target,) = params["continue"]
+        return urlsplit(target)
+
+    bq = destination("BigQuery")
+    assert (bq.scheme, bq.netloc, bq.path) == ("https", "console.cloud.google.com", "/bigquery")
+    assert parse_qs(bq.query) == {
+        "project": ["idp-airflow-lab-2026"],
+        "p": ["idp-airflow-lab-2026"],
+        "d": ["aula07"],
+        "t": [table],
+        "page": ["table"],
+    }
+    report = destination("Data Studio")
+    assert (report.scheme, report.netloc, report.path) == (
+        "https",
+        "datastudio.google.com",
+        "/reporting/create",
+    )
+    assert not report.fragment and "%60" in report.query and "%20" in report.query
+    assert parse_qs(report.query) == {
+        "c.mode": ["edit"],
+        "ds.connector": ["bigQuery"],
+        "ds.type": ["CUSTOM_QUERY"],
+        "ds.billingProjectId": ["idp-airflow-lab-2026"],
+        "ds.sql": [f"SELECT dia, {metric} FROM `idp-airflow-lab-2026.aula07.{table}` ORDER BY dia"],
+    }
+    assert "janela privativa" in message and "Gmail" in message
+    assert "private" not in message and "Spoofed" not in message
+
+
+def test_log_only_receipt_has_no_report():
+    from app.airflow_lab.worker import success_message
+
+    assert success_message({"exercise": "7.1"}) == "Execução e resultado verificados."

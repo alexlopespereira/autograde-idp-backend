@@ -8,6 +8,7 @@ import os
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from urllib.parse import quote, urlencode
 
 import google.auth
 import jwt
@@ -23,6 +24,7 @@ app = FastAPI()
 REPO = "alexlopespereira/airflow-lab-idp"
 API = "https://api.github.com"
 BUCKET = "aula07"
+METRICS = {"7.2": "preco_usd", "7.3": "quantidade"}
 FINAL = {"sucesso", "falha", "expirada"}
 
 
@@ -91,7 +93,9 @@ def upload(dag, code, display):
         if current and current.download_as_bytes() == data.encode():
             continue
         blob.upload_from_string(
-            data, content_type=kind, if_generation_match=current.generation if current else 0
+            data,
+            content_type=kind,
+            if_generation_match=current.generation if current else 0,
         )
 
 
@@ -135,7 +139,7 @@ def evaluate(job, path, info):
     client = bigquery.Client(project=PROJECT, location=REGION)
     table = PROJECT + "." + BUCKET + "." + table_id(job["exercise"], job["full_name"])
     btc = job["exercise"] == "7.2"
-    metric = "preco_usd" if btc else "quantidade"
+    metric = METRICS[job["exercise"]]
     target = client.get_table(table)
     if (target.labels or {}).get("aula07_dag") != job["dag"]:
         raise ValueError("Identificação da tabela inválida.")
@@ -225,6 +229,47 @@ def grade(job, points):
         raise RuntimeError("Sheet not confirmed")
 
 
+def _choose_account(destination):
+    # Only wrap the two Google URLs assembled below. Browser account indices vary.
+    return "https://accounts.google.com/AccountChooser?continue=" + quote(
+        destination, safe=""
+    )
+
+
+def success_message(job):
+    """The existing CLI displays this private receipt verbatim after validation."""
+    result = "Execução e resultado verificados."
+    exercise = job["exercise"]
+    if exercise == "7.1":
+        return result
+
+    identifier = table_id(exercise, job["full_name"])
+    table = f"{PROJECT}.{BUCKET}.{identifier}"
+    metric = METRICS[exercise]
+    bigquery_url = (
+        f"https://console.cloud.google.com/bigquery?project={PROJECT}"
+        f"&p={PROJECT}&d={BUCKET}&t={identifier}&page=table"
+    )
+    params = urlencode(
+        {
+            "c.mode": "edit",
+            "ds.connector": "bigQuery",
+            "ds.type": "CUSTOM_QUERY",
+            "ds.billingProjectId": PROJECT,
+            "ds.sql": f"SELECT dia, {metric} FROM `{table}` ORDER BY dia",
+        },
+        quote_via=quote,
+    )
+    report_url = f"https://datastudio.google.com/reporting/create?{params}"
+    return (
+        f"{result}\nTabela: {table}"
+        "\nEscolha o Gmail da turma. Se necessário, copie o link para uma janela privativa."
+        f"\nBigQuery: {_choose_account(bigquery_url)}"
+        f"\nData Studio: {_choose_account(report_url)}"
+        f"\nUse dia como dimensão e {metric} como métrica no lugar de Record Count."
+    )
+
+
 def advance(job, index, save):
     key = job["id"]
     dag = PREFIX[job["exercise"]] + "_" + job["student"]
@@ -287,15 +332,7 @@ def advance(job, index, save):
     if not job.get("score"):
         grade(job, points)
         save(score=sum(points))
-    message = "Execução e resultado verificados."
-    if job["exercise"] in ("7.2", "7.3"):
-        identifier = table_id(job["exercise"], job["full_name"])
-        message += (
-            f"\nTabela: {PROJECT}.{BUCKET}.{identifier}"
-            f"\nBigQuery: https://console.cloud.google.com/bigquery?project={PROJECT}"
-            f"&p={PROJECT}&d={BUCKET}&t={identifier}&page=table"
-        )
-    return "sucesso", message
+    return "sucesso", success_message(job)
 
 
 @app.post("/run")
