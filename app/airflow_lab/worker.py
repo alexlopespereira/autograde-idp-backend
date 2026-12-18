@@ -19,12 +19,11 @@ from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery, firestore, storage
 
 from .engine import END, PREFIX, dag_name, private_greeting, table_id
-from .service import COURSE, PROJECT, REGION, db
+from .service import COURSE, DATASET, PROJECT, REGION, bigquery_link, choose_account, db
 
 app = FastAPI()
 REPO = "alexlopespereira/airflow-lab-idp"
 API = "https://api.github.com"
-BUCKET = "aula07"
 METRICS = {"7.2": "preco_usd", "7.3": "quantidade"}
 FINAL = {"sucesso", "falha", "expirada"}
 
@@ -231,7 +230,7 @@ def evaluate(job, path, info):
             raise LogPending("Mensagem esperada ausente no log.")
         return [20, 20, 30, 30]
     client = bigquery.Client(project=PROJECT, location=REGION)
-    table = PROJECT + "." + BUCKET + "." + table_id(job["exercise"], job["full_name"])
+    table = PROJECT + "." + DATASET + "." + table_id(job["exercise"], job["full_name"])
     btc = job["exercise"] == "7.2"
     metric = METRICS[job["exercise"]]
     target = client.get_table(table)
@@ -323,13 +322,6 @@ def grade(job, points):
         raise RuntimeError("Sheet not confirmed")
 
 
-def _choose_account(destination):
-    # Only wrap the two Google URLs assembled below. Browser account indices vary.
-    return "https://accounts.google.com/AccountChooser?continue=" + quote(
-        destination, safe=""
-    )
-
-
 def success_message(job):
     """The existing CLI displays this private receipt verbatim after validation."""
     result = "Execução e resultado verificados."
@@ -338,12 +330,8 @@ def success_message(job):
         return result
 
     identifier = table_id(exercise, job["full_name"])
-    table = f"{PROJECT}.{BUCKET}.{identifier}"
+    table = f"{PROJECT}.{DATASET}.{identifier}"
     metric = METRICS[exercise]
-    bigquery_url = (
-        f"https://console.cloud.google.com/bigquery?project={PROJECT}"
-        f"&p={PROJECT}&d={BUCKET}&t={identifier}&page=table"
-    )
     params = urlencode(
         {
             "c.mode": "edit",
@@ -358,8 +346,8 @@ def success_message(job):
     return (
         f"{result}\nNome da tabela: {dag_name(exercise, job['full_name'])}\nTabela: {table}"
         "\nEscolha o Gmail da turma. Se necessário, copie o link para uma janela privativa."
-        f"\nBigQuery: {_choose_account(bigquery_url)}"
-        f"\nData Studio: {_choose_account(report_url)}"
+        f"\nBigQuery: {bigquery_link(identifier)}"
+        f"\nData Studio: {choose_account(report_url)}"
         f"\nUse dia como dimensão e {metric} como métrica no lugar de Record Count."
     )
 

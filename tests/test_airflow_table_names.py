@@ -150,3 +150,51 @@ def test_imports_are_discarded_but_imported_calls_are_rejected():
     engine.validate("7.1", raw, "Ana", full_name="Aluno Teste")
     with pytest.raises(ValueError):
         engine.validate("7.1", raw + "something()\n", "Ana", full_name="Aluno Teste")
+
+
+@pytest.mark.parametrize("exercise", ["7.1", "7.2", "7.3"])
+@pytest.mark.parametrize(
+    "state", ["aguardando", "publicada", "importando", "executando", "sucesso"]
+)
+def test_navigation_in_private_receipts(monkeypatch, exercise, state):
+    from urllib.parse import parse_qs, urlsplit
+
+    from app.airflow_lab import service, worker
+
+    base = "https://example.composer.googleusercontent.com"
+    monkeypatch.setenv("LAB_AIRFLOW", base + "/")
+    job = {
+        "exercise": exercise,
+        "full_name": "Ana Sá",
+        "dag": "internal",
+        "state": state,
+        "email": "private@example.invalid",
+        "message": "Aguardando importação da versão publicada.",
+    }
+    if state == "sucesso":
+        job["message"] = worker.success_message(job)
+        job.update(run_url=base + "/runs/abc", logs_url=base + "/runs/abc/logs")
+    elif state == "aguardando":
+        del job["message"]
+    before = job.copy()
+    data = service.status_payload(job, {"abc": {"slots": 1}})
+    msg = data["message"]
+    assert job == before and data["used"] == 1
+    assert msg.startswith(before.get("message", "Entrega recebida."))
+    assert msg.count("Airflow (Composer): " + base + "/dags") == 1
+    assert "private@example.invalid" not in str(data)
+    if state == "importando":
+        assert "run_url" not in data and "logs_url" not in data
+    if state == "sucesso":
+        assert data["run_url"] == job["run_url"] and data["logs_url"] == job["logs_url"]
+    if exercise == "7.1":
+        assert "bigquery" not in msg.lower() and "Data Studio" not in msg
+    else:
+        assert msg.count("BigQuery: ") == 1
+        assert ("Data Studio:" in msg) == (state == "sucesso")
+        link = next(
+            line.split(": ", 1)[1] for line in msg.splitlines() if line.startswith("BigQuery: ")
+        )
+        target = urlsplit(parse_qs(urlsplit(link).query)["continue"][0])
+        assert target.hostname == "console.cloud.google.com"
+        assert parse_qs(target.query)["t"] == [f"exercicio-7_{exercise[-1]}_ANA_SA"]

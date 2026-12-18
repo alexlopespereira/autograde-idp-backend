@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
 from google.api_core.exceptions import AlreadyExists
@@ -19,6 +20,7 @@ from .engine import (
     dag_name,
     render,
     student_id,
+    table_id,
     validate_submission,
 )
 
@@ -26,6 +28,7 @@ router = APIRouter()
 PROJECT = "idp-airflow-lab-2026"
 REGION = "us-central1"
 COURSE = "TD-2026-03"
+DATASET = "aula07"
 PUBLIC = {
     "id",
     "exercise",
@@ -94,15 +97,53 @@ def enqueue(key, index, when):
         pass
 
 
+def choose_account(destination):
+    """Let the student select their Google account without exposing their email."""
+    return "https://accounts.google.com/AccountChooser?continue=" + quote(
+        destination, safe=""
+    )
+
+
+def bigquery_link(identifier):
+    return choose_account(
+        f"https://console.cloud.google.com/bigquery?project={PROJECT}"
+        f"&p={PROJECT}&d={DATASET}&t={identifier}&page=table"
+    )
+
+
+def _status_message(job):
+    """Add navigation at read time, including for existing receipts and older CLIs."""
+    lines = [job.get("message") or "Entrega recebida."]
+    airflow = os.getenv("LAB_AIRFLOW", "").rstrip("/")
+    if airflow:
+        lines.append(f"Airflow (Composer): {airflow}/dags")
+        if job["state"] in {"aguardando", "publicada", "importando"}:
+            lines.append(
+                "Entre com a conta Google da turma. A DAG pode levar alguns minutos "
+                "para aparecer na lista."
+            )
+    if job["exercise"] in {"7.2", "7.3"} and job["state"] in {
+        "aguardando",
+        "publicada",
+        "importando",
+        "executando",
+    }:
+        identifier = table_id(job["exercise"], job["full_name"])
+        lines.append(f"BigQuery: {bigquery_link(identifier)}")
+        lines.append(
+            "Aguarde a confirmação da carga antes de conferir os dados desta entrega."
+        )
+    return "\n".join(lines)
+
+
 def status_payload(job, ledger):
-    return {
-        **{k: job[k] for k in PUBLIC if k in job},
-        **(
-            {"dag": dag_name(job["exercise"], job["full_name"])} if "dag" in job else {}
-        ),
-        "used": sum(v["slots"] for v in ledger.values()),
-        "limit": 20,
-    }
+    data = {k: job[k] for k in PUBLIC if k in job}
+    if "dag" in job:
+        data["dag"] = dag_name(job["exercise"], job["full_name"])
+        data["message"] = _status_message(job)
+    data["used"] = sum(v["slots"] for v in ledger.values())
+    data["limit"] = 20
+    return data
 
 
 def submit(user, body, preview):
