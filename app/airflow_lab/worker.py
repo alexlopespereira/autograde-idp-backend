@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery, firestore, storage
 
-from .engine import END, PREFIX, dag_name, table_id
+from .engine import END, PREFIX, dag_name, private_greeting, table_id
 from .service import COURSE, PROJECT, REGION, db
 
 app = FastAPI()
@@ -300,14 +300,19 @@ def advance(job, index, save):
             or meta.get("dag_display_name") != display
             or meta["has_import_errors"]
         ):
-            upload(dag, code, display)
+            private_code = (
+                private_greeting(code, job["name"])
+                if job["exercise"] == "7.1"
+                else code
+            )
+            upload(dag, private_code, display)
             return "importando", "Aguardando importação da versão publicada."
         info = airflow(
             "dags/" + dag + "/dagRuns",
             {
                 "dag_run_id": rid,
                 "logical_date": None,
-                "conf": {"nome": job["name"]} if job["exercise"] == "7.1" else {},
+                "conf": {},
             },
         )
         if info is None:

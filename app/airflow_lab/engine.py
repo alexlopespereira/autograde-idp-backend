@@ -20,6 +20,21 @@ HELLO = """from airflow.sdk import dag, task
 @dag(dag_id="exercicio-7.1-ALUNO-TESTE", schedule=None, catchup=False)
 def minha_primeira_dag():
     @task
+    def apresentar():
+        print("Olá! Meu nome é Aluno.")
+
+    apresentar()
+
+
+minha_primeira_dag()
+"""
+# Students using the earlier guide can still submit its exact template.
+_LEGACY_HELLO = """from airflow.sdk import dag, task
+
+
+@dag(dag_id="exercicio-7.1-ALUNO-TESTE", schedule=None, catchup=False)
+def minha_primeira_dag():
+    @task
     def apresentar(nome):
         print(f"Olá! Meu nome é {nome}.")
 
@@ -63,22 +78,16 @@ def student_id(email, secret):
     )
 
 
-def validate(exercise, source, name="", times=(), now=None, *, full_name=None):
-    if (
-        exercise not in SOURCES
-        or not isinstance(source, str)
-        or len(source.encode()) > 8192
-    ):
-        raise ValueError("Exercício inválido ou arquivo maior que 8 KiB.")
-    if re.search(
-        r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY|github_pat_|gh[pousr]_[A-Za-z0-9]{20,}|"
-        r"(?:api[_-]?key|token|senha|password|secret)\s*[:=]\s*\S)",
-        source,
-    ):
-        raise ValueError("Remova credenciais do arquivo, inclusive dos comentários.")
-    expected_name = dag_name(exercise, full_name) if full_name is not None else None
-    tree = parse_submission(source, exercise, expected_name)
-    expected = parse_submission(HELLO, "7.1")
+def _check_alias(value):
+    if not isinstance(value, str) or not value.isalpha() or len(value) > 30:
+        raise ValueError(
+            "Use um primeiro nome ou apelido de até 30 letras, visível à turma."
+        )
+    return value
+
+
+def _greeting(tree, legacy_name):
+    """Accept exactly one literal greeting, or the original parameterized task."""
 
     def canonical(module):
         defs = [n for n in ast.walk(module) if isinstance(n, ast.FunctionDef)]
@@ -98,18 +107,65 @@ def validate(exercise, source, name="", times=(), now=None, *, full_name=None):
                 n.id = mapping[n.id]
         return ast.dump(module)
 
-    if exercise != "7.1":
-        pipeline_plan(tree, SOURCES[exercise])
-    elif canonical(tree) != canonical(expected):
-        raise ValueError(
-            'Use uma tarefa com print(f"Olá! Meu nome é {nome}.") e o parâmetro nome do modelo.'
-        )
-    if exercise == "7.1" and (
-        not isinstance(name, str) or not name.isalpha() or len(name) > 30
+    message = 'Use @task sem parâmetros, print("Olá! Meu nome é Alex.") e a chamada apresentar().'
+    if legacy_name:
+        _check_alias(legacy_name)
+    actual = canonical(tree)
+    if actual == canonical(parse_submission(_LEGACY_HELLO, "7.1")):
+        return _check_alias(legacy_name)
+    literals = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    ]
+    if len(literals) != 1:
+        raise ValueError(message)
+    match = re.fullmatch(r"Olá! Meu nome é (.+)\.", literals[0].value)
+    if not match:
+        raise ValueError(message)
+    alias = _check_alias(match.group(1))
+    literals[0].value = "Olá! Meu nome é Aluno."
+    if ast.dump(tree) != canonical(parse_submission(HELLO, "7.1")):
+        raise ValueError(message)
+    return alias
+
+
+def private_greeting(code, alias):
+    """Personalize only the trusted task sent to Composer, keeping GitHub anonymous."""
+    marker = 'print("Olá! Meu nome é Aluno.")'
+    if code.count(marker) != 1:
+        raise ValueError("Versão da tarefa de apresentação inválida.")
+    return code.replace(marker, f'print("Olá! Meu nome é {_check_alias(alias)}.")')
+
+
+def validate(exercise, source, name="", times=(), now=None, *, full_name=None):
+    return validate_submission(exercise, source, name, times, now, full_name=full_name)[
+        0
+    ]
+
+
+def validate_submission(
+    exercise, source, name="", times=(), now=None, *, full_name=None
+):
+    if (
+        exercise not in SOURCES
+        or not isinstance(source, str)
+        or len(source.encode()) > 8192
     ):
-        raise ValueError(
-            "Escolha um primeiro nome ou apelido de até 30 letras, visível à turma."
-        )
+        raise ValueError("Exercício inválido ou arquivo maior que 8 KiB.")
+    if re.search(
+        r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY|github_pat_|gh[pousr]_[A-Za-z0-9]{20,}|"
+        r"(?:api[_-]?key|token|senha|password|secret)\s*[:=]\s*\S)",
+        source,
+    ):
+        raise ValueError("Remova credenciais do arquivo, inclusive dos comentários.")
+    expected_name = dag_name(exercise, full_name) if full_name is not None else None
+    tree = parse_submission(source, exercise, expected_name)
+    alias = ""
+    if exercise == "7.1":
+        alias = _greeting(tree, name)
+    else:
+        pipeline_plan(tree, SOURCES[exercise])
     if (
         not isinstance(times, (list, tuple))
         or len(times) > 19
@@ -129,7 +185,7 @@ def validate(exercise, source, name="", times=(), now=None, *, full_name=None):
         schedule.append(t.astimezone(timezone.utc).isoformat())
     if len(set(schedule)) != len(schedule):
         raise ValueError("Horário repetido.")
-    return sorted(schedule)
+    return sorted(schedule), alias
 
 
 def render(exercise, student, revision, source=None, *, full_name=None):

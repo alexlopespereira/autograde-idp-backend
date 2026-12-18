@@ -11,7 +11,16 @@ from google.api_core.exceptions import AlreadyExists
 from google.cloud import firestore, tasks_v2
 from google.protobuf.timestamp_pb2 import Timestamp
 
-from .engine import END, PREFIX, SOURCES, START, dag_name, render, student_id, validate
+from .engine import (
+    END,
+    PREFIX,
+    SOURCES,
+    START,
+    dag_name,
+    render,
+    student_id,
+    validate_submission,
+)
 
 router = APIRouter()
 PROJECT = "idp-airflow-lab-2026"
@@ -130,7 +139,9 @@ def submit(user, body, preview):
             return ref.get(transaction=tx).to_dict(), ledger
         try:
             dag_name(ex, user.roster.nome)
-            dates = validate(*args, now=now, full_name=user.roster.nome)
+            dates, alias = validate_submission(
+                *args, now=now, full_name=user.roster.nome
+            )
             _, code = render(
                 ex, student, key, body.dag_source, full_name=user.roster.nome
             )
@@ -142,7 +153,7 @@ def submit(user, body, preview):
             "dag": dag,
             "student": student,
             "email": user.email,
-            "name": body.lab_name if ex == "7.1" else "",
+            "name": alias,
             "full_name": user.roster.nome,
             "exercise": ex,
             "state": "aguardando",

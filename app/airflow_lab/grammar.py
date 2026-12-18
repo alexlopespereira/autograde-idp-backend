@@ -38,6 +38,22 @@ def parse_submission(text, exercise, expected=None):
         ) from None
     error = "Use @dag(dag_id=..., schedule=None, catchup=False) e chame a DAG uma vez."
     etl = exercise != "7.1"
+    # Resolve only the literal name supplied in the starter. Never evaluate Python.
+    binding = "TABELA_DESTINO" if etl else "NOME_DAG"
+    name_assignment = None
+    if len(module.body) == 3:
+        name_assignment = module.body[0]
+        require(
+            isinstance(name_assignment, ast.Assign)
+            and len(name_assignment.targets) == 1
+            and isinstance(name_assignment.targets[0], ast.Name)
+            and name_assignment.targets[0].id == binding
+            and isinstance(name_assignment.value, ast.Constant)
+            and isinstance(name_assignment.value.value, str),
+            error,
+        )
+        if not etl:
+            module.body.pop(0)
     require(len(module.body) == 2 + etl, error)
     fn, start = module.body[-2:]
     require(isinstance(fn, ast.FunctionDef) and len(fn.decorator_list) == 1, error)
@@ -49,6 +65,12 @@ def parse_submission(text, exercise, expected=None):
         error,
     )
     ident = keys["dag_id"]
+    if (
+        isinstance(ident, ast.Name)
+        and ident.id == binding
+        and name_assignment is not None
+    ):
+        ident = name_assignment.value
     require(
         isinstance(ident, ast.Constant)
         and isinstance(ident.value, str)
@@ -59,16 +81,10 @@ def parse_submission(text, exercise, expected=None):
         and (expected is None or ident.value == expected),
         f"Use dag_id {expected or 'exercicio-' + exercise + '-MEU-NOME'} conforme a matrícula.",
     )
-    if etl:
-        target = module.body[0]
+    if name_assignment is not None:
         require(
-            isinstance(target, ast.Assign)
-            and len(target.targets) == 1
-            and isinstance(target.targets[0], ast.Name)
-            and target.targets[0].id == "TABELA_DESTINO"
-            and isinstance(target.value, ast.Constant)
-            and target.value.value == ident.value,
-            "Defina TABELA_DESTINO com o mesmo nome da DAG da sua matrícula.",
+            name_assignment.value.value == ident.value,
+            f"Defina {binding} com o mesmo nome da DAG da sua matrícula.",
         )
     deco.keywords = [ast.keyword(arg=k, value=keys[k]) for k in ("schedule", "catchup")]
     shell = ast.parse(

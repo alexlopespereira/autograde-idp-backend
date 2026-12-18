@@ -62,7 +62,9 @@ def test_log_availability_after_completion():
     ):
         api.side_effect = [None, {"tags": [{"name": "rev:old"}]}]
         assert worker.advance(job, 0, save)[0] == "importando"
-        upload.assert_called_once_with(job["dag"], job["approved_code"], "exercicio-7.1-ANA-SA")
+        upload.assert_called_once_with(
+            job["dag"], engine.private_greeting(job["approved_code"], "Ana"), "exercicio-7.1-ANA-SA"
+        )
         api.side_effect = [
             None,
             {
@@ -73,7 +75,7 @@ def test_log_availability_after_completion():
             {"state": "queued"},
         ]
         assert worker.advance(job, 0, save)[0] == "executando"
-        assert api.call_args.args[1]["conf"] == {"nome": "Ana"}
+        assert api.call_args.args[1]["conf"] == {}
         with patch.object(worker, "grade") as grade:
             for missing in (None, {"content": []}, {"content": [{"event": "Outro"}]}):
                 api.side_effect = [{"state": "success"}, missing]
@@ -92,3 +94,18 @@ def test_log_availability_after_completion():
                 assert status == ("executando" if n < 5 else "falha")
             grade.assert_called_once()
             assert job["log_checks"] == {"0": 3, "1": 5}
+
+
+def test_greeting_uses_the_checked_literal_without_configuration():
+    from app.airflow_lab import engine
+
+    source = engine.HELLO.replace("é Aluno.", "é Alex.")
+    assert engine.validate_submission("7.1", source, full_name="Aluno Teste") == ([], "Alex")
+    public = engine.render("7.1", "a" + "1" * 16, "0" * 32, source)[1]
+    private = engine.private_greeting(public, "Alex")
+    assert "Alex" not in public and 'print("Olá! Meu nome é Alex.")' in private
+    assert "dag_run.conf" not in private and "def apresentar():" in private
+    with pytest.raises(ValueError):
+        engine.validate("7.1", source.replace("Alex.", "Ana Silva."))
+    with pytest.raises(ValueError):
+        engine.private_greeting(public, "invalid!")
