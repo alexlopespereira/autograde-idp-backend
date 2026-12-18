@@ -15,6 +15,7 @@ import google.auth
 import jwt
 import requests
 from fastapi import FastAPI, HTTPException
+from google.api_core.exceptions import BadRequest, Forbidden, NotFound
 from google.auth.transport.requests import AuthorizedSession
 from google.cloud import bigquery, firestore, storage
 
@@ -352,6 +353,37 @@ def success_message(job):
     )
 
 
+def ensure_destination(job):
+    """Create only the roster-bound destination of a confirmed, ready ETL run."""
+    exercise = job["exercise"]
+    if exercise == "7.1":
+        return
+    identifier = table_id(exercise, job["full_name"])
+    dag = PREFIX[exercise] + "_" + job["student"]
+    if dag != job["dag"] or not re.fullmatch(r"a[0-9a-f]{16}", job["student"]):
+        raise ValueError("Identificação da DAG inválida.")
+    fields = [
+        bigquery.SchemaField("dia", "DATE", mode="REQUIRED"),
+        bigquery.SchemaField(
+            METRICS[exercise], "NUMERIC" if exercise == "7.2" else "INTEGER", mode="REQUIRED"
+        ),
+    ]
+    target = bigquery.Table(f"{PROJECT}.{DATASET}.{identifier}", schema=fields)
+    target.labels = {"aula07_dag": dag, "lab": "td202603"}
+    target.friendly_name = dag_name(exercise, job["full_name"])
+    client = bigquery.Client(project=PROJECT, location=REGION)
+    # A retry or a later run may find an existing table. Never relabel or truncate it here.
+    actual = client.create_table(target, exists_ok=True, timeout=12)
+    if (
+        actual.reference != target.reference
+        or actual.table_type != "TABLE"
+        or (actual.labels or {}).get("aula07_dag") != dag
+        or actual.friendly_name != target.friendly_name
+        or list(actual.schema) != fields
+    ):
+        raise ValueError("A tabela existente não corresponde à entrega. Avise o professor.")
+
+
 def advance(job, index, save):
     key = job["id"]
     dag = PREFIX[job["exercise"]] + "_" + job["student"]
@@ -409,6 +441,12 @@ def advance(job, index, save):
                 return "importando", "Aguardando sincronização dos executores."
             if time.time() < job["ready_at"]:
                 return "importando", "Aguardando sincronização dos executores."
+        try:
+            ensure_destination(job)
+        except ValueError as error:
+            return "falha", str(error)
+        except (BadRequest, Forbidden, NotFound):
+            return "falha", "Não foi possível preparar a tabela no BigQuery. Avise o professor."
         info = airflow(
             "dags/" + dag + "/dagRuns",
             {
