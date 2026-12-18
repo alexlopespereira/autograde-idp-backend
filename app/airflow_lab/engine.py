@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .grammar import parse_submission, pipeline_plan
 
-START = datetime.fromisoformat("2026-12-18T18:30:00-03:00")
+START = datetime.fromisoformat("2026-12-18T00:00:00-03:00")
 END = datetime.fromisoformat("2026-12-20T23:59:00-03:00")
 SOURCES = {"7.1": "hello", "7.2": "coingecko", "7.3": "openfda"}
 PREFIX = {"7.1": "hello", "7.2": "btc", "7.3": "fda"}

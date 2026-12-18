@@ -189,7 +189,9 @@ def _coerce_datetime(raw: Any) -> datetime | None:
     return None
 
 
-def _compute_late(fecha: Any, submitted_at: datetime) -> tuple[bool, int]:
+def _compute_late(
+    fecha: Any, submitted_at: datetime, *, local_days: bool = False
+) -> tuple[bool, int]:
     """(late, dias) contra o prazo recomendado — que pode vir de dois lugares.
 
     Recebe a DATA, nao o `Exercise`: desde que o cronograma mora no calendario
@@ -203,6 +205,12 @@ def _compute_late(fecha: Any, submitted_at: datetime) -> tuple[bool, int]:
     recomendado = _coerce_datetime(fecha)
     if recomendado is None:
         return False, 0
+    if local_days:
+        # A midnight crossing counts immediately in the calendar's time zone.
+        if recomendado.tzinfo is None:
+            recomendado = _ensure_aware_utc(recomendado)
+        local_time = submitted_at.astimezone(recomendado.tzinfo)
+        return local_time > recomendado, max(0, (local_time.date() - recomendado.date()).days)
     recomendado = _ensure_aware_utc(recomendado)
     days = max(0, (submitted_at - recomendado).days)
     return (days > 0), days
@@ -258,7 +266,7 @@ class _Cronograma:
     abre: datetime | None
     fecha: datetime | None
     origem: str  # "calendario" | "yaml"
-    bloquear_apos_prazo: bool = False
+    atraso_por_dia_local: bool = False
 
 
 def _resolver_cronograma(
@@ -314,7 +322,7 @@ def _resolver_cronograma(
             abre=janela.abre,
             fecha=janela.fecha,
             origem="calendario",
-            bloquear_apos_prazo=janela.bloquear_apos_prazo,
+            atraso_por_dia_local=janela.atraso_por_dia_local,
         )
 
     tem_legado = bool(exercise.turmas) or exercise.disponivel_a_partir_de is not None
@@ -484,15 +492,6 @@ def _validate_and_grade(
             + _faq("exercise_not_open_yet"),
         )
 
-    if cronograma.bloquear_apos_prazo and cronograma.fecha is not None:
-        if submitted_at > _ensure_aware_utc(cronograma.fecha):
-            return _json_error(
-                403,
-                "exercise_closed",
-                f"O prazo do exercício {exercise.id} da turma {cronograma.turma} "
-                f"terminou em {cronograma.fecha.isoformat(timespec='seconds')}.",
-            )
-
     # Exercicio com `requer_repositorio: false` nao e avaliado pelo GitHub: nao
     # ha owner_repo, nao ha checagem de dono e nao ha chamada a API. A amarra de
     # identidade fica com o login Google + roster, e — quando o YAML declara
@@ -583,7 +582,9 @@ def _validate_and_grade(
     bulletin = grade(exercise, evidence)
     if error := _evaluation_error(bulletin):
         return error
-    late, days = _compute_late(cronograma.fecha, submitted_at)
+    late, days = _compute_late(
+        cronograma.fecha, submitted_at, local_days=cronograma.atraso_por_dia_local
+    )
     return exercise, yaml_text, bulletin, late, days
 
 

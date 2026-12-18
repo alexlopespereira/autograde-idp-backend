@@ -166,11 +166,11 @@ COM_CAL = {calendario_url(BASE, "IA-2026-01"): CAL_IA}
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/grade-preview", "/submissions"])
 @pytest.mark.parametrize("after", [False, True])
-async def test_optional_hard_deadline_includes_last_microsecond(ambiente, route, after):
+async def test_local_deadline_flags_late_submissions_without_blocking(ambiente, route, after):
     end = datetime.fromisoformat("2026-12-28T23:59:59.999999-03:00")
     cal = CAL_IA.replace(
         "2026-10-20T23:59:59-03:00",
-        end.isoformat() + "\n  bloquear_apos_prazo: true",
+        end.isoformat() + "\n  atraso_por_dia_local: true",
     )
     now = end.astimezone(timezone.utc) + timedelta(microseconds=int(after))
     ambiente.setattr(endpoints_module, "_now_utc", lambda: now)
@@ -179,14 +179,12 @@ async def test_optional_hard_deadline_includes_last_microsecond(ambiente, route,
     if route == "/submissions":
         body["submission_uuid"] = "abc45678-1234-4777-8000-112233445566"
     response = await _post(app, route, body)
-    if after:
-        assert response.status_code == 403, response.text
-        assert response.json()["error"] == "exercise_closed"
-        assert not sheets.linhas
-    else:
-        assert response.status_code == 200, response.text
-        assert response.json()["late"] is False
-        assert len(sheets.linhas) == int(route == "/submissions")
+    assert response.status_code == 200, response.text
+    assert response.json()["late"] is after
+    assert response.json()["dias_apos_recomendado"] == int(after)
+    assert len(sheets.linhas) == int(route == "/submissions")
+    if sheets.linhas:
+        assert sheets.linhas[0].late is after
 
 
 # ---------- a regressão dos 107 dias ----------------------------------------

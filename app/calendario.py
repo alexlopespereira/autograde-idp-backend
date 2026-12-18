@@ -33,9 +33,9 @@ Formato (`<base do curso>/turmas/<TURMA>.yaml`)::
       ia-3.1:
         fecha: 2026-10-27T23:59:59-03:00   # exceção explícita
 
-`fecha` define o prazo recomendado por padrão. Com `bloquear_apos_prazo: true`,
-a turma pode enviar até esse instante, inclusive. Antes de `abre`, o exercício
-responde `exercise_not_open_yet`.
+`fecha` marca o prazo recomendado e permite entregas posteriores. Com
+`atraso_por_dia_local: true`, a contagem considera a data no fuso do prazo.
+Antes de `abre`, o exercício responde `exercise_not_open_yet`.
 
 Estar listado aqui É a matrícula: se o exercício não aparece no calendário de
 nenhuma turma do aluno, ele não é elegível. Por isso ``exercicios:`` aceita
@@ -72,7 +72,7 @@ class Janela:
     exercicio: str
     abre: datetime
     fecha: datetime | None
-    bloquear_apos_prazo: bool = False
+    atraso_por_dia_local: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,9 +122,9 @@ def parse_calendario(yaml_text: str) -> Calendario:
         _parse_datetime(padrao["fecha"], "padrao.fecha") if "fecha" in padrao else None
     )
 
-    bloquear_padrao = padrao.get("bloquear_apos_prazo", False)
-    if not isinstance(bloquear_padrao, bool):
-        raise CalendarioValidationError("padrao.bloquear_apos_prazo deve ser booleano")
+    local_days_default = padrao.get("atraso_por_dia_local", False)
+    if not isinstance(local_days_default, bool):
+        raise CalendarioValidationError("padrao.atraso_por_dia_local deve ser booleano")
 
     exercicios = data.get("exercicios")
     if not isinstance(exercicios, dict) or not exercicios:
@@ -161,13 +161,13 @@ def parse_calendario(yaml_text: str) -> Calendario:
             raise CalendarioValidationError(
                 f"exercicios.{eid}: sem `abre` e sem `padrao.abre`"
             )
-        bloquear = override.get("bloquear_apos_prazo", bloquear_padrao)
-        if not isinstance(bloquear, bool) or (bloquear and fecha is None):
+        local_days = override.get("atraso_por_dia_local", local_days_default)
+        if not isinstance(local_days, bool):
             raise CalendarioValidationError(
-                f"exercicios.{eid}: bloquear_apos_prazo exige booleano e prazo definido para bloquear"
+                f"exercicios.{eid}: atraso_por_dia_local deve ser booleano"
             )
         janelas[eid] = Janela(
-            turma=turma, exercicio=eid, abre=abre, fecha=fecha, bloquear_apos_prazo=bloquear
+            turma=turma, exercicio=eid, abre=abre, fecha=fecha, atraso_por_dia_local=local_days
         )
 
     return Calendario(turma=turma, janelas=janelas)
