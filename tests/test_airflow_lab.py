@@ -56,14 +56,19 @@ def test_log_availability_after_completion():
     with (
         patch.object(worker, "END", datetime.max.replace(tzinfo=timezone.utc)),
         patch.dict(os.environ, {"LAB_AIRFLOW": "https://example.invalid"}),
-        patch.object(worker, "github", return_value="fake"),
+        patch.object(worker, "github", return_value="fake") as publish,
         patch.object(worker, "upload") as upload,
         patch.object(worker, "airflow") as api,
     ):
         api.side_effect = [None, {"tags": [{"name": "rev:old"}]}]
         assert worker.advance(job, 0, save)[0] == "importando"
+        publish.assert_called_once_with(
+            job["dag"], job["approved_code"], exercise="7.1", full_name="Ana Sá"
+        )
         upload.assert_called_once_with(
-            job["dag"], engine.private_greeting(job["approved_code"], "Ana"), "exercicio-7.1-ANA-SA"
+            job["dag"],
+            engine.private_greeting(job["approved_code"], "Ana"),
+            "exercicio-7.1-ANA-SA",
         )
         api.side_effect = [
             None,
@@ -100,7 +105,10 @@ def test_greeting_uses_the_checked_literal_without_configuration():
     from app.airflow_lab import engine
 
     source = engine.HELLO.replace("é Aluno.", "é Alex.")
-    assert engine.validate_submission("7.1", source, full_name="Aluno Teste") == ([], "Alex")
+    assert engine.validate_submission("7.1", source, full_name="Aluno Teste") == (
+        [],
+        "Alex",
+    )
     public = engine.render("7.1", "a" + "1" * 16, "0" * 32, source)[1]
     private = engine.private_greeting(public, "Alex")
     assert "Alex" not in public and 'print("Olá! Meu nome é Alex.")' in private
@@ -109,3 +117,52 @@ def test_greeting_uses_the_checked_literal_without_configuration():
         engine.validate("7.1", source.replace("Alex.", "Ana Silva."))
     with pytest.raises(ValueError):
         engine.private_greeting(public, "invalid!")
+
+
+@pytest.mark.parametrize(
+    "exercise,prefix", [("7.1", "hello"), ("7.2", "btc"), ("7.3", "fda")]
+)
+def test_github_uses_roster_filename_for_both_publishers(exercise, prefix, monkeypatch):
+    import base64
+    from datetime import timezone
+    from unittest.mock import Mock
+
+    from app.airflow_lab import worker
+
+    dag = prefix + "_a" + "e" * 16
+    code = f"DAG_ID = {dag!r}\n"
+    name = "  Ana  Sá-Lima  "
+    path = f"dags/exercicio-{exercise}_ANA_SA_LIMA.py"
+    monkeypatch.setattr(worker, "END", datetime.max.replace(tzinfo=timezone.utc))
+    monkeypatch.setenv("LAB_PUBLISHER", "deploy-key")
+    with patch.object(worker, "_publish_with_deploy_key") as publish:
+        worker.github(dag, code, exercise=exercise, full_name=name)
+        publish.assert_called_once_with(dag, code, path)
+
+    monkeypatch.setenv("LAB_PUBLISHER", "app")
+    for var in ("LAB_APP_ID", "LAB_APP_KEY", "LAB_INSTALLATION"):
+        monkeypatch.setenv(var, "1")
+    api = Mock()
+    api.post.return_value.json.return_value = {"token": "test"}
+    api.put.return_value.json.return_value = {"commit": {"sha": "snapshot"}}
+    saved = Mock(status_code=200)
+    saved.json.return_value = {
+        "sha": "file",
+        "content": base64.b64encode(code.encode()),
+    }
+    api.get.side_effect = [Mock(status_code=404), saved, saved]
+    with (
+        patch.object(worker, "requests", api),
+        patch.object(worker.jwt, "encode", return_value="test"),
+    ):
+        url = worker.github(dag, code, exercise=exercise, full_name=name)
+        assert url == f"https://github.com/{worker.REPO}/blob/snapshot/{path}"
+        assert api.put.call_args.args[0].endswith("/contents/" + path)
+        with pytest.raises(worker.PublicationConflict):
+            worker.github(
+                prefix + "_a" + "f" * 16,
+                code,
+                exercise=exercise,
+                full_name="Ana Sa Lima",
+            )
+        api.put.assert_called_once()

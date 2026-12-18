@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -33,16 +34,30 @@ HOST_KEY = (
 )
 
 
-def _publish_with_deploy_key(dag, code):
-    import re
+class PublicationConflict(ValueError):
+    """Another enrollment already owns the normalized public filename."""
+
+
+def publication_path(dag, exercise, full_name):
+    """Use only the validated roster name, never the submitted filename or alias."""
+    display = dag_name(exercise, full_name)
+    if not re.fullmatch(PREFIX[exercise] + r"_a[a-f0-9]{16}", dag):
+        raise ValueError("Invalid lab DAG ID")
+    stem = display.removeprefix("exercicio-").replace("-", "_")
+    return f"dags/exercicio-{stem}.py"
+
+
+def _check_owner(previous, dag):
+    # The trusted renderer emits this literal in the module header.
+    if f"DAG_ID = {dag!r}".encode() not in previous.splitlines():
+        raise PublicationConflict("Public filename already in use")
+
+
+def _publish_with_deploy_key(dag, code, path):
     import subprocess
     import tempfile
     from pathlib import Path
 
-    if not re.fullmatch(r"(hello|btc|fda)_a[a-f0-9]{16}", dag):
-        raise ValueError("Invalid lab DAG ID")
-    if datetime.now(UTC) >= END:
-        raise ValueError("Publication window closed")
     # Use an object database without a working tree. Never execute repository files.
     with tempfile.TemporaryDirectory(prefix="lab-publish-") as directory:
         root = Path(directory)
@@ -79,11 +94,12 @@ def _publish_with_deploy_key(dag, code):
                 check=True,
             ).stdout
 
-        path = "dags/" + dag + ".py"
         remote = f"ssh://git@ssh.github.com:443/{REPO}.git"
         git("init", "--quiet", "--bare", "--initial-branch=main")
         git("fetch", "--depth=1", "--no-tags", remote, "refs/heads/main")
         head = git("rev-parse", "FETCH_HEAD").decode().strip()
+        if git("ls-tree", head, "--", path):
+            _check_owner(git("show", head + ":" + path), dag)
         git("read-tree", head)
         blob = git("hash-object", "-w", "--stdin", data=code.encode()).decode().strip()
         git("update-index", "--add", "--cacheinfo", "100644", blob, path)
@@ -100,9 +116,12 @@ def _publish_with_deploy_key(dag, code):
         return f"https://github.com/{REPO}/blob/{head}/{path}"
 
 
-def github(dag, code):
+def github(dag, code, *, exercise, full_name):
+    path = publication_path(dag, exercise, full_name)
+    if datetime.now(UTC) >= END:
+        raise ValueError("Publication window closed")
     if os.environ.get("LAB_PUBLISHER") == "deploy-key":
-        return _publish_with_deploy_key(dag, code)
+        return _publish_with_deploy_key(dag, code, path)
     now = int(time.time())
     token = jwt.encode(
         {"iat": now - 60, "exp": now + 480, "iss": os.environ["LAB_APP_ID"]},
@@ -123,7 +142,6 @@ def github(dag, code):
     )
     auth.raise_for_status()
     headers = {"Authorization": "Bearer " + auth.json()["token"]}
-    path = "dags/" + dag + ".py"
     url = API + "/repos/" + REPO + "/contents/" + path
     existing = requests.get(url, headers=headers, params={"ref": "main"}, timeout=10)
     payload = {
@@ -134,7 +152,9 @@ def github(dag, code):
     if existing.status_code != 404:
         existing.raise_for_status()
         payload["sha"] = existing.json()["sha"]
-        if base64.b64decode(existing.json()["content"]) == code.encode():
+        previous = base64.b64decode(existing.json()["content"])
+        _check_owner(previous, dag)
+        if previous == code.encode():
             head = requests.get(
                 API + "/repos/" + REPO + "/commits/main", headers=headers, timeout=10
             )
@@ -361,7 +381,16 @@ def advance(job, index, save):
     if datetime.now(UTC) >= END and not job.get("code_url"):
         return "expirada", "Janela encerrada."
     if not job.get("code_url"):
-        save(code_url=github(dag, code), state="publicada")
+        try:
+            url = github(
+                dag, code, exercise=job["exercise"], full_name=job["full_name"]
+            )
+        except PublicationConflict:
+            return (
+                "falha",
+                "Já existe um arquivo com esse nome para outra matrícula. Avise o professor.",
+            )
+        save(code_url=url, state="publicada")
     info = airflow(path, missing=True)
     if info is None:
         if datetime.now(UTC) >= END:
