@@ -194,7 +194,6 @@ def render(exercise, student, revision, source=None, *, full_name=None):
     ):
         raise ValueError("Identificador inválido.")
     dag_id = PREFIX[exercise] + "_" + student
-    minutes = 1 if exercise == "7.1" else 5
     header = f"""from datetime import timedelta
 from pathlib import Path
 from airflow.sdk import dag, task
@@ -208,7 +207,7 @@ DISPLAY_NAME = _name_file.read_text(encoding="utf-8").strip() if _name_file.is_f
     decorator = f"""
 @dag(dag_id=DAG_ID, dag_display_name=DISPLAY_NAME,
      schedule=None, catchup=False, is_paused_upon_creation=False,
-     max_active_runs=1, dagrun_timeout=timedelta(minutes={minutes}),
+     max_active_runs=1, dagrun_timeout=timedelta(minutes=5),
      tags=["aula07", "rev:" + REVISION])
 """
     if exercise == "7.1":

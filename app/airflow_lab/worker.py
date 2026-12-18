@@ -380,7 +380,18 @@ def advance(job, index, save):
                 else code
             )
             upload(dag, private_code, display)
+            if job.get("observed_run") == rid:
+                save(observed_run=None)
             return "importando", "Aguardando importação da versão publicada."
+        # Composer syncs the scheduler and workers separately. Defer via
+        # Cloud Tasks instead of tying up the only worker while waiting.
+        grace = int(os.getenv("LAB_SYNC_GRACE_SECONDS", "0"))
+        if grace > 0:
+            if job.get("observed_run") != rid:
+                save(observed_run=rid, ready_at=time.time() + grace)
+                return "importando", "Aguardando sincronização dos executores."
+            if time.time() < job["ready_at"]:
+                return "importando", "Aguardando sincronização dos executores."
         info = airflow(
             "dags/" + dag + "/dagRuns",
             {
