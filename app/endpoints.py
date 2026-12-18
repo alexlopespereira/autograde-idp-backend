@@ -258,6 +258,7 @@ class _Cronograma:
     abre: datetime | None
     fecha: datetime | None
     origem: str  # "calendario" | "yaml"
+    bloquear_apos_prazo: bool = False
 
 
 def _resolver_cronograma(
@@ -313,6 +314,7 @@ def _resolver_cronograma(
             abre=janela.abre,
             fecha=janela.fecha,
             origem="calendario",
+            bloquear_apos_prazo=janela.bloquear_apos_prazo,
         )
 
     tem_legado = bool(exercise.turmas) or exercise.disponivel_a_partir_de is not None
@@ -481,6 +483,15 @@ def _validate_and_grade(
             f"lado — volte depois dessa data. "
             + _faq("exercise_not_open_yet"),
         )
+
+    if cronograma.bloquear_apos_prazo and cronograma.fecha is not None:
+        if submitted_at > _ensure_aware_utc(cronograma.fecha):
+            return _json_error(
+                403,
+                "exercise_closed",
+                f"O prazo do exercício {exercise.id} da turma {cronograma.turma} "
+                f"terminou em {cronograma.fecha.isoformat(timespec='seconds')}.",
+            )
 
     # Exercicio com `requer_repositorio: false` nao e avaliado pelo GitHub: nao
     # ha owner_repo, nao ha checagem de dono e nao ha chamada a API. A amarra de

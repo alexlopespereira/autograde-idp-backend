@@ -33,8 +33,9 @@ Formato (`<base do curso>/turmas/<TURMA>.yaml`)::
       ia-3.1:
         fecha: 2026-10-27T23:59:59-03:00   # exceção explícita
 
-`fecha` é o prazo recomendado: passar dele marca `late`, não bloqueia. `abre`
-bloqueia — antes dela o exercício responde `exercise_not_open_yet`.
+`fecha` define o prazo recomendado por padrão. Com `bloquear_apos_prazo: true`,
+a turma pode enviar até esse instante, inclusive. Antes de `abre`, o exercício
+responde `exercise_not_open_yet`.
 
 Estar listado aqui É a matrícula: se o exercício não aparece no calendário de
 nenhuma turma do aluno, ele não é elegível. Por isso ``exercicios:`` aceita
@@ -71,6 +72,7 @@ class Janela:
     exercicio: str
     abre: datetime
     fecha: datetime | None
+    bloquear_apos_prazo: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,10 @@ def parse_calendario(yaml_text: str) -> Calendario:
         _parse_datetime(padrao["fecha"], "padrao.fecha") if "fecha" in padrao else None
     )
 
+    bloquear_padrao = padrao.get("bloquear_apos_prazo", False)
+    if not isinstance(bloquear_padrao, bool):
+        raise CalendarioValidationError("padrao.bloquear_apos_prazo deve ser booleano")
+
     exercicios = data.get("exercicios")
     if not isinstance(exercicios, dict) or not exercicios:
         raise CalendarioValidationError(
@@ -155,7 +161,14 @@ def parse_calendario(yaml_text: str) -> Calendario:
             raise CalendarioValidationError(
                 f"exercicios.{eid}: sem `abre` e sem `padrao.abre`"
             )
-        janelas[eid] = Janela(turma=turma, exercicio=eid, abre=abre, fecha=fecha)
+        bloquear = override.get("bloquear_apos_prazo", bloquear_padrao)
+        if not isinstance(bloquear, bool) or (bloquear and fecha is None):
+            raise CalendarioValidationError(
+                f"exercicios.{eid}: bloquear_apos_prazo exige booleano e prazo definido para bloquear"
+            )
+        janelas[eid] = Janela(
+            turma=turma, exercicio=eid, abre=abre, fecha=fecha, bloquear_apos_prazo=bloquear
+        )
 
     return Calendario(turma=turma, janelas=janelas)
 
