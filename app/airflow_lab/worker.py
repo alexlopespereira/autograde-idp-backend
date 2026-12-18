@@ -28,7 +28,81 @@ METRICS = {"7.2": "preco_usd", "7.3": "quantidade"}
 FINAL = {"sucesso", "falha", "expirada"}
 
 
+HOST_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+)
+
+
+def _publish_with_deploy_key(dag, code):
+    import re
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    if not re.fullmatch(r"(hello|btc|fda)_a[a-f0-9]{16}", dag):
+        raise ValueError("Invalid lab DAG ID")
+    if datetime.now(UTC) >= END:
+        raise ValueError("Publication window closed")
+    # Use an object database without a working tree. Never execute repository files.
+    with tempfile.TemporaryDirectory(prefix="lab-publish-") as directory:
+        root = Path(directory)
+        key = root / "identity"
+        key.write_bytes(Path("/secrets/github/id_ed25519").read_bytes())
+        key.chmod(0o600)
+        (root / "hosts").write_text("[ssh.github.com]:443 " + HOST_KEY + "\n")
+        identity = "airflow-lab-idp@users.noreply.github.com"
+        env = {
+            "HOME": directory,
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "ssh",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Airflow Lab",
+            "GIT_COMMITTER_NAME": "Airflow Lab",
+            "GIT_AUTHOR_EMAIL": identity,
+            "GIT_COMMITTER_EMAIL": identity,
+            "GIT_SSH_COMMAND": (
+                "ssh -F /dev/null -o IdentitiesOnly=yes -o BatchMode=yes "
+                "-o ConnectTimeout=10 -o StrictHostKeyChecking=yes "
+                f"-o UserKnownHostsFile={root}/hosts -i {key}"
+            ),
+        }
+
+        def git(*args, data=None):
+            return subprocess.run(
+                ["git", *args],
+                input=data,
+                env=env,
+                cwd=root,
+                timeout=35,
+                capture_output=True,
+                check=True,
+            ).stdout
+
+        path = "dags/" + dag + ".py"
+        remote = f"ssh://git@ssh.github.com:443/{REPO}.git"
+        git("init", "--quiet", "--bare", "--initial-branch=main")
+        git("fetch", "--depth=1", "--no-tags", remote, "refs/heads/main")
+        head = git("rev-parse", "FETCH_HEAD").decode().strip()
+        git("read-tree", head)
+        blob = git("hash-object", "-w", "--stdin", data=code.encode()).decode().strip()
+        git("update-index", "--add", "--cacheinfo", "100644", blob, path)
+        tree = git("write-tree").decode().strip()
+        if tree != git("rev-parse", head + "^{tree}").decode().strip():
+            head = (
+                git("commit-tree", tree, "-p", head, "-m", "Publish " + dag)
+                .decode()
+                .strip()
+            )
+            git("push", remote, head + ":refs/heads/main")
+        if git("show", head + ":" + path) != code.encode():
+            raise ValueError("Published bytes mismatch")
+        return f"https://github.com/{REPO}/blob/{head}/{path}"
+
+
 def github(dag, code):
+    if os.environ.get("LAB_PUBLISHER") == "deploy-key":
+        return _publish_with_deploy_key(dag, code)
     now = int(time.time())
     token = jwt.encode(
         {"iat": now - 60, "exp": now + 480, "iss": os.environ["LAB_APP_ID"]},
@@ -334,6 +408,11 @@ def advance(job, index, save):
         return "executando", "Execução concluída. Aguardando o log do Airflow."
     except ValueError as error:
         return "falha", str(error)
+    # Only the instructor's private rehearsal creates a pilot record. Student
+    # submissions are reconstructed server-side and cannot supply this field.
+    if job.get("pilot") is True:
+        save(pilot_score=sum(points))
+        return "sucesso", success_message(job)
     if not job.get("score"):
         grade(job, points)
         save(score=sum(points))
