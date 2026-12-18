@@ -3,7 +3,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from airflow.sdk import task
 
-    AGGREGATE = str()
+    from .transform import apply_plan
+
+    REQUEST = ("", 5)
+    TRANSFORM = ()
     SOURCE = str()
     DAG_ID = str()
 
@@ -12,21 +15,37 @@ import hashlib
 import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from urllib.parse import urlencode
+
+ENDPOINTS = {
+    "coingecko": (
+        "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart",
+        {"vs_currency": "usd", "days": "8", "precision": "6"},
+    ),
+    "openfda": (
+        "https://api.fda.gov/drug/event.json",
+        {"search": "receivedate:[20250106 TO 20250112]", "count": "receivedate"},
+    ),
+}
 
 
-def collect(source, get):
-    if source == "coingecko":
-        url = "https://api.coingecko.com/api/v3/coins/bitcoin/market_chart?vs_currency=usd&days=8&precision=6"
-    elif source == "openfda":
-        url = "https://api.fda.gov/drug/event.json?search=receivedate:%5B20250106+TO+20250112%5D&count=receivedate"
-    else:
+def api_url(source):
+    if source not in ENDPOINTS:
         raise ValueError("Fonte desconhecida")
+    endpoint, params = ENDPOINTS[source]
+    return endpoint + "?" + urlencode(params, safe=":")
+
+
+def collect(source, get, request_url=None):
+    url = api_url(source)
+    if request_url is not None and request_url != url:
+        raise ValueError("Requisição fora do contrato da atividade.")
     import time
 
     attempts = 3 if source == "coingecko" else 7
     for attempt in range(attempts):
         try:
-            response = get(url)
+            response = get(request_url or url)
             if response.status_code == 200:
                 return response.json()
             if response.status_code not in {408, 429, 500, 502, 503, 504}:
@@ -117,10 +136,10 @@ def pipeline():
             session.mount("https://", HTTPAdapter(max_retries=0))
 
             def get(url):
-                return session.get(url, allow_redirects=False, timeout=5)
+                return session.get(url, allow_redirects=False, timeout=REQUEST[1])
 
             if SOURCE != "coingecko":
-                return collect(SOURCE, get)
+                return collect(SOURCE, get, REQUEST[0])
             from google.api_core.exceptions import NotFound, PreconditionFailed
             from google.cloud import storage
 
@@ -139,7 +158,7 @@ def pipeline():
             try:
                 return json.loads(blob.download_as_bytes(timeout=8))
             except NotFound:
-                payload = collect(SOURCE, get)
+                payload = collect(SOURCE, get, REQUEST[0])
                 normalize(SOURCE, payload, day)
                 try:
                     blob.upload_from_string(
@@ -149,12 +168,13 @@ def pipeline():
                     return json.loads(blob.download_as_bytes(timeout=8))
                 return payload
 
-    @task(task_id=AGGREGATE or "validar", **options)
-    def aggregate(payload):
+    @task(**options)
+    def transformar(payload):
         end = (
             get_current_context()["dag_run"].start_date.astimezone(timezone.utc).date()
         )
-        return normalize(SOURCE, payload, end)
+        expected = normalize(SOURCE, payload, end)
+        return apply_plan(TRANSFORM, SOURCE, payload, end, expected)
 
     @task(**options)
     def publicar(rows):
@@ -179,17 +199,7 @@ def pipeline():
         load_rows(client, rows, DAG_ID, SOURCE, job_id, config)
         print("Carga concluída com sete dias")
 
-    rows = aggregate(extrair())
-    if AGGREGATE:
-
-        @task(**options)
-        def validar(series):
-            if len(series) != 7 or len({row["dia"] for row in series}) != 7:
-                raise ValueError("Esperados sete dias distintos")
-            return series
-
-        rows = validar(rows)
-    publicar(rows)
+    publicar(transformar(extrair()))
 
 
 if "DAG_ID" in globals():

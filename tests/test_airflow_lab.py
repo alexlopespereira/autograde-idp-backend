@@ -62,12 +62,12 @@ def test_log_availability_after_completion():
     ):
         api.side_effect = [None, {"tags": [{"name": "rev:old"}]}]
         assert worker.advance(job, 0, save)[0] == "importando"
-        upload.assert_called_once_with(job["dag"], job["approved_code"], "exercicio-7.1_ANA_SA")
+        upload.assert_called_once_with(job["dag"], job["approved_code"], "exercicio-7.1-ANA-SA")
         api.side_effect = [
             None,
             {
                 "tags": [{"name": "rev:" + job["id"]}],
-                "dag_display_name": "exercicio-7.1_ANA_SA",
+                "dag_display_name": "exercicio-7.1-ANA-SA",
                 "has_import_errors": False,
             },
             {"state": "queued"},

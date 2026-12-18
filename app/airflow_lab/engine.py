@@ -7,7 +7,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .grammar import pipeline_steps
+from .grammar import parse_submission, pipeline_plan
 
 START = datetime.fromisoformat("2026-12-18T18:30:00-03:00")
 END = datetime.fromisoformat("2026-12-20T23:59:00-03:00")
@@ -17,7 +17,7 @@ FILES = {"7.1": "minha_primeira_dag.py", "7.2": "bitcoin.py", "7.3": "openfda.py
 HELLO = """from airflow.sdk import dag, task
 
 
-@dag(schedule=None, catchup=False)
+@dag(dag_id="exercicio-7.1-ALUNO-TESTE", schedule=None, catchup=False)
 def minha_primeira_dag():
     @task
     def apresentar(nome):
@@ -28,23 +28,6 @@ def minha_primeira_dag():
 
 minha_primeira_dag()
 """
-FLOW = """from airflow.sdk import dag
-from aula07 import extrair, validar, publicar
-
-
-@dag(schedule=None, catchup=False)
-def pipeline():
-    dados = extrair("FONTE", dias=7)
-    linhas = validar(dados)
-    publicar(linhas)
-
-
-pipeline()
-"""
-
-
-def example(exercise):
-    return HELLO if exercise == "7.1" else FLOW.replace("FONTE", SOURCES[exercise])
 
 
 def dag_name(exercise, full_name):
@@ -56,17 +39,19 @@ def dag_name(exercise, full_name):
     slug = re.sub(r"[^A-Z0-9]+", "_", folded).strip("_")
     if not slug or len(slug) > 180:
         raise ValueError("Revise o nome completo na matrícula.")
-    return "exercicio-" + exercise + "_" + slug
+    return "exercicio-" + exercise + "-" + slug.replace("_", "-")
 
 
 def table_id(exercise, full_name):
     if exercise not in ("7.2", "7.3"):
         raise ValueError("Atividade sem tabela.")
-    return dag_name(exercise, full_name).replace(".", "_", 1)
+    return "exercicio-" + dag_name(exercise, full_name).removeprefix(
+        "exercicio-"
+    ).replace(".", "_", 1).replace("-", "_")
 
 
 def display_name(identifier):
-    return identifier.replace("exercicio-7_", "exercicio-7.", 1)
+    return identifier.replace("exercicio-7_", "exercicio-7.", 1).replace("_", "-")
 
 
 def student_id(email, secret):
@@ -78,7 +63,7 @@ def student_id(email, secret):
     )
 
 
-def validate(exercise, source, name="", times=(), now=None):
+def validate(exercise, source, name="", times=(), now=None, *, full_name=None):
     if (
         exercise not in SOURCES
         or not isinstance(source, str)
@@ -91,16 +76,9 @@ def validate(exercise, source, name="", times=(), now=None):
         source,
     ):
         raise ValueError("Remova credenciais do arquivo, inclusive dos comentários.")
-    try:
-        tree = ast.parse(source)
-    except (SyntaxError, RecursionError, ValueError) as exc:
-        raise ValueError(
-            f"Python inválido na linha {getattr(exc, 'lineno', '?')}."
-        ) from None
-    if sum(1 for _ in ast.walk(tree)) > 160:
-        raise ValueError("Estrutura excede o modelo da aula.")
-    # Normalize local identifiers, never user strings, calls, imports or attributes.
-    expected = ast.parse(example(exercise))
+    expected_name = dag_name(exercise, full_name) if full_name is not None else None
+    tree = parse_submission(source, exercise, expected_name)
+    expected = parse_submission(HELLO, "7.1")
 
     def canonical(module):
         defs = [n for n in ast.walk(module) if isinstance(n, ast.FunctionDef)]
@@ -121,7 +99,7 @@ def validate(exercise, source, name="", times=(), now=None):
         return ast.dump(module)
 
     if exercise != "7.1":
-        pipeline_steps(tree, SOURCES[exercise])
+        pipeline_plan(tree, SOURCES[exercise])
     elif canonical(tree) != canonical(expected):
         raise ValueError(
             'Use uma tarefa com print(f"Olá! Meu nome é {nome}.") e o parâmetro nome do modelo.'
@@ -154,7 +132,7 @@ def validate(exercise, source, name="", times=(), now=None):
     return sorted(schedule)
 
 
-def render(exercise, student, revision, source=None):
+def render(exercise, student, revision, source=None, *, full_name=None):
     if not re.fullmatch("a[0-9a-f]{16}", student) or not re.fullmatch(
         "[0-9a-f]{32}", revision
     ):
@@ -184,10 +162,13 @@ DISPLAY_NAME = _name_file.read_text(encoding="utf-8").strip() if _name_file.is_f
     else:
         header += "SOURCE = " + repr(SOURCES[exercise]) + "\n"
         template = Path(__file__).with_name("runtime.py").read_text()
-        steps = pipeline_steps(
-            ast.parse(source or example(exercise)), SOURCES[exercise]
+        expected_name = dag_name(exercise, full_name) if full_name is not None else None
+        request, transform = pipeline_plan(
+            parse_submission(source, exercise, expected_name), SOURCES[exercise]
         )
-        header += "AGGREGATE = " + repr(steps[1] if len(steps) == 4 else None) + "\n"
+        header += "REQUEST = " + repr(request) + "\n"
+        header += "TRANSFORM = " + repr(transform) + "\n"
+        header += Path(__file__).with_name("transform.py").read_text() + "\n"
         body = template.replace("# DAG_FACTORY", decorator)
         decorator = ""
     code = header + decorator + body

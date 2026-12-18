@@ -73,7 +73,10 @@ def enqueue(key, index, when):
             "url": url + "/run",
             "body": json.dumps({"id": key, "index": index}).encode(),
             "headers": {"Content-Type": "application/json"},
-            "oidc_token": {"service_account_email": os.environ["LAB_INVOKER"], "audience": url},
+            "oidc_token": {
+                "service_account_email": os.environ["LAB_INVOKER"],
+                "audience": url,
+            },
         },
     }
     try:
@@ -85,7 +88,9 @@ def enqueue(key, index, when):
 def status_payload(job, ledger):
     return {
         **{k: job[k] for k in PUBLIC if k in job},
-        **({"dag": dag_name(job["exercise"], job["full_name"])} if "dag" in job else {}),
+        **(
+            {"dag": dag_name(job["exercise"], job["full_name"])} if "dag" in job else {}
+        ),
         "used": sum(v["slots"] for v in ledger.values()),
         "limit": 20,
     }
@@ -98,7 +103,9 @@ def submit(user, body, preview):
         raise HTTPException(403, "Laboratório fora da janela de entregas.")
     student = who(user)
     if ex not in SOURCES or not body.dag_source:
-        raise HTTPException(422, "Use o CLI atualizado e o arquivo Python da atividade.")
+        raise HTTPException(
+            422, "Use o CLI atualizado e o arquivo Python da atividade."
+        )
     args = (ex, body.dag_source, body.lab_name, body.run_at)
     digest = hashlib.sha256(json.dumps(args).encode()).hexdigest()
     key = hashlib.sha256(
@@ -123,10 +130,12 @@ def submit(user, body, preview):
             return ref.get(transaction=tx).to_dict(), ledger
         try:
             dag_name(ex, user.roster.nome)
-            dates = validate(*args, now=now)
+            dates = validate(*args, now=now, full_name=user.roster.nome)
+            _, code = render(
+                ex, student, key, body.dag_source, full_name=user.roster.nome
+            )
         except (ValueError, TypeError, RecursionError) as exc:
             raise HTTPException(422, str(exc)) from None
-        _, code = render(ex, student, key, body.dag_source)
         reserve(ledger, key, digest, 1 + len(dates))
         job = {
             "id": key,
@@ -168,13 +177,15 @@ def status(identifier: str, request: Request):
     store = db()
     if identifier in SOURCES:
         dag = PREFIX[identifier] + "_" + student
-        identifier = (store.collection("lab_quotas").document(dag).get().to_dict() or {}).get(
-            "latest", ""
-        )
+        identifier = (
+            store.collection("lab_quotas").document(dag).get().to_dict() or {}
+        ).get("latest", "")
     if len(identifier) != 32 or not identifier.isalnum():
         raise HTTPException(404, "Entrega não encontrada.")
     job = store.collection("lab_jobs").document(identifier).get().to_dict()
     if not job or job["student"] != student:
         raise HTTPException(404, "Entrega não encontrada.")
-    ledger = store.collection("lab_quotas").document(job["dag"]).get().to_dict()["ledger"]
+    ledger = (
+        store.collection("lab_quotas").document(job["dag"]).get().to_dict()["ledger"]
+    )
     return status_payload(job, ledger)

@@ -7,11 +7,20 @@ from app.airflow_lab import engine, runtime
 
 
 def test_public_dag_resolves_private_table_by_label():
-    dag, code = engine.render("7.2", "a" + "0" * 16, "9" * 32)
+    from app.airflow_lab import grammar
+
+    raw = engine.HELLO.replace("ALUNO-TESTE", "JULIA-D-AVILA-DOS-SANTOS")
+    engine.validate("7.1", raw, "Julia", full_name="Júlia D’Ávila dos Santos")
+    _, code = engine.render("7.1", "a" + "0" * 16, "9" * 32, raw)
+    assert "JULIA-D-AVILA-DOS-SANTOS" not in code
+    assert "JULIA_D_AVILA_DOS_SANTOS" not in code
+    with pytest.raises(ValueError):
+        grammar.parse_submission(raw, "7.1", "exercicio-7.1-OUTRA")
+    dag = engine.PREFIX["7.2"] + "_a" + "0" * 16
     name = engine.table_id("7.2", "  Júlia D’Ávila  dos Santos ")
     assert name == "exercicio-7_2_JULIA_D_AVILA_DOS_SANTOS"
-    assert engine.display_name(name) == "exercicio-7.2_JULIA_D_AVILA_DOS_SANTOS"
-    assert name not in code
+    assert engine.display_name(name) == "exercicio-7.2-JULIA-D-AVILA-DOS-SANTOS"
+    assert name not in dag
     client = Mock()
     target = SimpleNamespace(table_id=name, labels={"aula07_dag": dag})
     other = SimpleNamespace(table_id="exercicio-7_2_OUTRA", labels={"aula07_dag": "btc_other"})
@@ -68,6 +77,7 @@ def test_private_receipt_prepares_only_the_verified_student_query(exercise, metr
     )
     links = dict(line.split(": ", 1) for line in message.splitlines() if ": " in line)
     table = f"exercicio-{prefix}_JULIA_D_AVILA"
+    assert links["Nome da tabela"] == f"exercicio-{exercise}-JULIA-D-AVILA"
     assert links["Tabela"] == f"idp-airflow-lab-2026.aula07.{table}"
 
     def destination(label):
@@ -114,3 +124,29 @@ def test_log_only_receipt_has_no_report():
     from app.airflow_lab.worker import success_message
 
     assert success_message({"exercise": "7.1"}) == "Execução e resultado verificados."
+
+
+def test_only_validated_api_requests_reach_the_runner():
+    import ast
+
+    from app.airflow_lab import grammar
+
+    endpoint = runtime.api_url("openfda")
+    call = ast.parse(f"requests.get({endpoint!r}, timeout=3)", mode="eval").body
+    assert grammar.request_plan(call, {}, "openfda") == (endpoint, 3)
+    for invalid in [
+        endpoint + "&count=receivedate",
+        endpoint.replace("api.fda.gov", "example.invalid"),
+        endpoint.replace("20250112", "20250113"),
+    ]:
+        call.args[0] = ast.Constant(value=invalid)
+        with pytest.raises(ValueError):
+            grammar.request_plan(call, {}, "openfda")
+
+
+def test_imports_are_discarded_but_imported_calls_are_rejected():
+    raw = "from other_module import something\n" + engine.HELLO
+    raw = raw.replace("        print", "        import no_such_package\n        print")
+    engine.validate("7.1", raw, "Ana", full_name="Aluno Teste")
+    with pytest.raises(ValueError):
+        engine.validate("7.1", raw + "something()\n", "Ana", full_name="Aluno Teste")

@@ -262,7 +262,7 @@ def success_message(job):
     )
     report_url = f"https://datastudio.google.com/reporting/create?{params}"
     return (
-        f"{result}\nTabela: {table}"
+        f"{result}\nNome da tabela: {dag_name(exercise, job['full_name'])}\nTabela: {table}"
         "\nEscolha o Gmail da turma. Se necessário, copie o link para uma janela privativa."
         f"\nBigQuery: {_choose_account(bigquery_url)}"
         f"\nData Studio: {_choose_account(report_url)}"
