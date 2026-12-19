@@ -198,3 +198,22 @@ def test_navigation_in_private_receipts(monkeypatch, exercise, state):
         target = urlsplit(parse_qs(urlsplit(link).query)["continue"][0])
         assert target.hostname == "console.cloud.google.com"
         assert parse_qs(target.query)["t"] == [f"exercicio-7_{exercise[-1]}_ANA_SA"]
+
+
+def test_abbreviated_roster_names_and_grading_status():
+    from app.airflow_lab import service
+
+    full = "Júlia Maria dos Santos"
+    for suffix in ["Júlia_Santos", "julia-m-santos", "JULIA", "J Santos"]:
+        engine.validate("7.1", engine.HELLO.replace("ALUNO-TESTE", suffix), full_name=full)
+    for suffix in ["Maria-Julia", "J-M", "MEU-NOME", "Outra", "Julia@example.org"]:
+        with pytest.raises(ValueError):
+            engine.validate("7.1", engine.HELLO.replace("ALUNO-TESTE", suffix), full_name=full)
+
+    job = {"exercise": "7.1", "state": "executando", "dag": "private", "full_name": full}
+    pending = service.status_payload(job, {})
+    assert pending["dag"] == "exercicio-7.1-JULIA-MARIA-DOS-SANTOS"
+    assert "autograde status 7.1" in pending["message"] and "score" not in pending
+    job.update(state="sucesso", score=100)
+    done = service.status_payload(job, {})
+    assert "autograde notas" in done["message"] and done["score"] == 100

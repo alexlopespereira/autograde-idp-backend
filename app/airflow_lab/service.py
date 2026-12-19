@@ -114,6 +114,15 @@ def bigquery_link(identifier):
 def _status_message(job):
     """Add navigation at read time, including for existing receipts and older CLIs."""
     lines = [job.get("message") or "Entrega recebida."]
+    if job["exercise"] == "7.1":
+        if job.get("score") is not None:
+            lines.append("Nota registrada. Consulte o boletim com autograde notas.")
+        elif job["state"] in {"aguardando", "publicada", "importando", "executando"}:
+            lines.append(
+                "Nota pendente. A correção leva alguns minutos e depende do sucesso "
+                "da execução e da verificação da mensagem no log. "
+                "Acompanhe com autograde status 7.1 sem reenviar o arquivo."
+            )
     airflow = os.getenv("LAB_AIRFLOW", "").rstrip("/")
     if airflow:
         lines.append(f"Airflow (Composer): {airflow}/dags")

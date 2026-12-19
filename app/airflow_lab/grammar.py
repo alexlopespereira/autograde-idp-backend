@@ -2,6 +2,7 @@
 
 import ast
 import re
+import unicodedata
 from datetime import date
 from urllib.parse import parse_qsl
 
@@ -19,6 +20,43 @@ class StripImports(ast.NodeTransformer):
         return None
 
     visit_ImportFrom = visit_Import
+
+
+def _name_parts(value, exercise):
+    """Normalize only the human suffix. Never use it to select a student or resource."""
+    prefix = f"exercicio-{exercise}-"
+    if not isinstance(value, str) or not value.startswith(prefix):
+        return []
+    suffix = unicodedata.normalize("NFD", value[len(prefix) :])
+    suffix = "".join(c for c in suffix if not unicodedata.combining(c)).upper()
+    if len(suffix) > 180 or not re.fullmatch(r"[A-Z0-9]+(?:[-_ ]+[A-Z0-9]+)*", suffix):
+        return []
+    return re.split(r"[-_ ]+", suffix)
+
+
+def _matches_roster(parts, expected, exercise):
+    if not parts:
+        return False
+    if expected is None:
+        return True
+    roster = _name_parts(expected, exercise)
+    if parts == roster:
+        return True
+    # Allow omitted names and initials, preserving order and one real name.
+    remaining = iter(roster)
+    complete = False
+    for part in parts:
+        for word in remaining:
+            if part == word or (len(part) == 1 and word.startswith(part)):
+                complete |= (
+                    part == word
+                    and len(word) > 1
+                    and word not in {"DA", "DE", "DO", "DAS", "DOS"}
+                )
+                break
+        else:
+            return False
+    return complete
 
 
 def parse_submission(text, exercise, expected=None):
@@ -71,20 +109,19 @@ def parse_submission(text, exercise, expected=None):
         and name_assignment is not None
     ):
         ident = name_assignment.value
+    parts = (
+        _name_parts(ident.value, exercise) if isinstance(ident, ast.Constant) else []
+    )
     require(
-        isinstance(ident, ast.Constant)
-        and isinstance(ident.value, str)
-        and re.fullmatch(
-            "exercicio-" + re.escape(exercise) + r"-[A-Z0-9]+(?:-[A-Z0-9]+)*",
-            ident.value,
-        )
-        and (expected is None or ident.value == expected),
-        f"Use dag_id {expected or 'exercicio-' + exercise + '-MEU-NOME'} conforme a matrícula.",
+        _matches_roster(parts, expected, exercise),
+        f"Use dag_id {expected or 'exercicio-' + exercise + '-MEU-NOME'}. "
+        "Pode omitir sobrenomes ou usar iniciais na ordem da matrícula. "
+        "Mantenha ao menos um nome por extenso. Aceitamos hífen e sublinhado.",
     )
     if name_assignment is not None:
         require(
-            name_assignment.value.value == ident.value,
-            f"Defina {binding} com o mesmo nome da DAG da sua matrícula.",
+            _name_parts(name_assignment.value.value, exercise) == parts,
+            f"Use o mesmo nome em {binding} e dag_id.",
         )
     deco.keywords = [ast.keyword(arg=k, value=keys[k]) for k in ("schedule", "catchup")]
     shell = ast.parse(
